@@ -8,6 +8,7 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
+from scipy.stats import ttest_ind
 from sklearn.metrics import mean_absolute_error, mean_squared_error
 from sklearn.preprocessing import MinMaxScaler
 
@@ -20,7 +21,9 @@ st.set_page_config(
     initial_sidebar_state="expanded"
 )
 
-APP_VERSION = "4.0"
+APP_VERSION = "5.0"
+SIGNIFICANCE_LEVEL = 0.05
+ACCEPTABLE_ERROR = 5.0
 
 MONTH_LOOKUP = {
     m.lower(): i
@@ -44,7 +47,6 @@ st.markdown("""
     --navy: #10243A;
     --navy2: #193B55;
     --teal: #0D9488;
-    --teal-light: #E6F5F3;
     --bg: #F4F7FA;
     --text: #1E293B;
     --muted: #64748B;
@@ -68,7 +70,6 @@ html, body, [class*="css"] {
 
 [data-testid="stSidebar"] {
     background: var(--navy);
-    border-right: 0;
 }
 
 [data-testid="stSidebar"] * {
@@ -82,10 +83,6 @@ html, body, [class*="css"] {
 
 [data-testid="stSidebar"] hr {
     border-color: #35506A;
-}
-
-[data-testid="stSidebar"] [data-testid="stCaptionContainer"] {
-    color: #A9BDCF !important;
 }
 
 .hero {
@@ -133,7 +130,7 @@ html, body, [class*="css"] {
     margin-bottom: 16px;
 }
 
-.info-card {
+.info-card, .metric-card, .upload-card {
     background: white;
     border: 1px solid var(--border);
     border-radius: 15px;
@@ -141,37 +138,35 @@ html, body, [class*="css"] {
     min-height: 115px;
 }
 
-.info-card .card-label {
+.info-card .card-label,
+.metric-card .metric-label {
     color: #64748B;
     font-size: 12px;
     font-weight: 600;
     margin-bottom: 9px;
 }
 
-.info-card .card-value {
+.info-card .card-value,
+.metric-card .metric-value {
     color: #10243A;
     font-size: 25px;
     font-weight: 800;
 }
 
-.info-card .card-note {
+.info-card .card-note,
+.metric-card .metric-description {
     color: #94A3B8;
     font-size: 11px;
     margin-top: 5px;
 }
 
 .upload-card {
-    background: white;
-    border: 1px solid #E2E8F0;
-    border-radius: 16px;
-    padding: 20px;
-    min-height: 150px;
+    min-height: 145px;
 }
 
 .upload-card h3 {
     color: #10243A;
     font-size: 17px;
-    margin-bottom: 5px;
 }
 
 .upload-card p {
@@ -190,53 +185,11 @@ html, body, [class*="css"] {
     margin-bottom: 12px;
 }
 
-.metric-card {
-    background: white;
-    border: 1px solid #E2E8F0;
-    border-radius: 15px;
-    padding: 19px 20px;
-    min-height: 120px;
-}
-
-.metric-card .metric-label {
-    color: #64748B;
-    font-size: 12px;
-    font-weight: 600;
-}
-
-.metric-card .metric-value {
-    color: #10243A;
-    font-size: 25px;
-    font-weight: 800;
-    margin-top: 7px;
-}
-
-.metric-card .metric-description {
-    color: #94A3B8;
-    font-size: 11px;
-    margin-top: 5px;
-}
-
-div[data-testid="stMetric"] {
-    background: white;
-    border: 1px solid #E2E8F0;
-    border-radius: 14px;
-    padding: 17px;
-}
-
-div[data-testid="stMetric"] label {
-    color: #64748B;
-}
-
-.stButton > button {
-    border-radius: 10px;
-    font-weight: 600;
-    min-height: 42px;
-}
-
+.stButton > button,
 .stDownloadButton > button {
     border-radius: 10px;
     font-weight: 600;
+    min-height: 42px;
 }
 
 div[data-testid="stFileUploader"] {
@@ -246,20 +199,11 @@ div[data-testid="stFileUploader"] {
     padding: 12px;
 }
 
-div[data-testid="stDataFrame"] {
+div[data-testid="stDataFrame"],
+div[data-testid="stExpander"] {
     border: 1px solid #E2E8F0;
     border-radius: 12px;
     overflow: hidden;
-}
-
-div[data-testid="stExpander"] {
-    background: white;
-    border: 1px solid #E2E8F0;
-    border-radius: 12px;
-}
-
-.stAlert {
-    border-radius: 12px;
 }
 
 hr {
@@ -267,12 +211,6 @@ hr {
     margin-top: 25px;
     margin-bottom: 25px;
 }
-
-.small-muted {
-    color: #64748B;
-    font-size: 12px;
-}
-
 </style>
 """, unsafe_allow_html=True)
 
@@ -342,6 +280,31 @@ def clean_columns(df):
     return result
 
 
+def find_year_columns(columns):
+    matches = []
+
+    for col in columns:
+        normalized = re.sub(
+            r"[^a-z0-9]", "", str(col).lower()
+        )
+        if normalized in {"year", "yyyy", "yearvalue"}:
+            matches.append(col)
+
+    return matches
+
+
+def has_embedded_year(series):
+    """Check whether date values already contain a year."""
+    values = series.dropna().astype(str).str.strip()
+
+    if values.empty:
+        return False
+
+    parsed = pd.to_datetime(values, errors="coerce")
+
+    return bool(parsed.notna().all())
+
+
 def read_files(files):
     if not files:
         return None
@@ -365,14 +328,24 @@ def read_files(files):
         )
 
         if filename.lower().endswith(".csv"):
-            frame = pd.read_csv(uploaded)
+            frame = clean_columns(pd.read_csv(uploaded))
 
-            has_year = any(
-                "year" in str(c).lower()
-                for c in frame.columns
-            )
+            date_candidates = [
+                c for c in frame.columns
+                if "month" in c.lower() or "date" in c.lower()
+            ]
 
-            if file_year and not has_year:
+            year_candidates = find_year_columns(frame.columns)
+
+            # Only infer a year if the date column has no year
+            if (
+                file_year
+                and not year_candidates
+                and not (
+                    date_candidates
+                    and has_embedded_year(frame[date_candidates[0]])
+                )
+            ):
                 frame["Year"] = file_year
 
             frame["_Source_File"] = filename
@@ -388,7 +361,7 @@ def read_files(files):
                 if sheet_df.empty:
                     continue
 
-                frame = sheet_df.copy()
+                frame = clean_columns(sheet_df)
 
                 sheet_match = re.fullmatch(
                     r"(19\d{2}|20\d{2}|21\d{2})",
@@ -400,13 +373,22 @@ def read_files(files):
                     if sheet_match else None
                 )
 
-                has_year = any(
-                    "year" in str(c).lower()
-                    for c in frame.columns
-                )
+                date_candidates = [
+                    c for c in frame.columns
+                    if "month" in c.lower() or "date" in c.lower()
+                ]
 
-                if not has_year:
+                year_candidates = find_year_columns(frame.columns)
+
+                if (
+                    not year_candidates
+                    and not (
+                        date_candidates
+                        and has_embedded_year(frame[date_candidates[0]])
+                    )
+                ):
                     inferred_year = sheet_year or file_year
+
                     if inferred_year:
                         frame["Year"] = inferred_year
 
@@ -429,34 +411,12 @@ def read_files(files):
         sort=False
     )
 
-    combined = clean_columns(combined)
-
-    for col in combined.columns:
-        if "year" in str(col).lower():
-            combined[col] = combined[col].replace(
-                r"^\s*$", np.nan, regex=True
-            ).ffill()
-
-    return combined
+    return clean_columns(combined)
 
 
 # =========================================================
-# 4. DATA VALIDATION
+# 4. DATA VALIDATION AND DATE PARSING
 # =========================================================
-
-def find_year_columns(columns):
-    matches = []
-
-    for col in columns:
-        normalized = re.sub(
-            r"[^a-z0-9]", "", str(col).lower()
-        )
-
-        if normalized in {"year", "yyyy", "yearvalue"}:
-            matches.append(col)
-
-    return matches
-
 
 def numeric_clean(series):
     if pd.api.types.is_numeric_dtype(series):
@@ -511,6 +471,19 @@ def month_number(value):
 def parse_months(df, month_col, year_col=None):
     values = df[month_col]
 
+    # First priority: date values that already contain a year.
+    parsed_dates = pd.to_datetime(
+        values,
+        errors="coerce"
+    )
+
+    if parsed_dates.notna().all():
+        return pd.PeriodIndex(
+            parsed_dates.dt.to_period("M"),
+            freq="M"
+        )
+
+    # Second priority: Month names/numbers + separate Year.
     if year_col and year_col in df.columns:
         months = values.map(month_number)
         years = numeric_clean(df[year_col])
@@ -538,43 +511,22 @@ def parse_months(df, month_col, year_col=None):
             freq="M"
         )
 
-    parsed = []
+    raise ValueError(
+        "Month values must include a year. "
+        "Use dates such as 2024-01 or provide a separate Year column."
+    )
 
-    for value in values:
-        if pd.isna(value):
-            parsed.append(pd.NaT)
-            continue
 
-        if isinstance(value, pd.Timestamp):
-            parsed.append(pd.Period(value, freq="M"))
-            continue
+def duplicate_month_message(periods):
+    series = pd.Series(periods.astype(str))
+    duplicates = series[series.duplicated(keep=False)].unique()
 
-        text = str(value).strip()
+    examples = ", ".join(duplicates[:10])
 
-        token = re.sub(
-            r"[^a-z]", "", text.lower()
-        )
-
-        if token in MONTH_LOOKUP:
-            parsed.append(pd.NaT)
-            continue
-
-        dt = pd.to_datetime(text, errors="coerce")
-
-        parsed.append(
-            pd.Period(dt, freq="M")
-            if not pd.isna(dt) else pd.NaT
-        )
-
-    result = pd.PeriodIndex(parsed, freq="M")
-
-    if result.isna().any():
-        raise ValueError(
-            "Month values must include a year. "
-            "Use dates such as 2024-01 or provide a Year column."
-        )
-
-    return result
+    return (
+        f"Duplicate monthly records detected: {examples}. "
+        "Check whether multiple files or sheets contain overlapping months."
+    )
 
 
 # =========================================================
@@ -594,10 +546,25 @@ def prepare_dataset(
     main = clean_columns(main_df)
 
     periods = parse_months(
-        main, month_col, year_col
+        main,
+        month_col,
+        year_col
     )
 
+    if periods.duplicated().any():
+        raise ValueError(duplicate_month_message(periods))
+
     target = numeric_clean(main[target_col])
+
+    if target.isna().any():
+        raise ValueError(
+            "The selected kWh column contains blank or invalid values."
+        )
+
+    if (target < 0).any():
+        raise ValueError(
+            "Negative kWh values were detected."
+        )
 
     data = pd.DataFrame({
         "Month": periods.to_timestamp(),
@@ -618,29 +585,18 @@ def prepare_dataset(
         if col not in excluded and col not in data.columns:
             data[col] = main[col].to_numpy()
 
-    if data["Consumption_kWh"].isna().any():
-        raise ValueError(
-            "The selected kWh column contains blank or invalid values."
-        )
-
-    if (data["Consumption_kWh"] < 0).any():
-        raise ValueError(
-            "Negative kWh values were detected."
-        )
-
     if extra_df is not None:
         extra = clean_columns(extra_df)
 
         selected = list(extra_selected_columns or [])
 
-        missing = [
-            c for c in selected
-            if c not in extra.columns
+        missing_columns = [
+            c for c in selected if c not in extra.columns
         ]
 
-        if missing:
+        if missing_columns:
             raise ValueError(
-                f"Additional columns not found: {missing}"
+                f"Additional columns not found: {missing_columns}"
             )
 
         if extra_month_col:
@@ -650,33 +606,31 @@ def prepare_dataset(
                 extra_year_col
             )
 
-            extra = extra[selected].copy()
-
-            extra["_MonthKey"] = extra_periods.astype(str)
-            data["_MonthKey"] = periods.astype(str)
-
-            if extra["_MonthKey"].duplicated().any():
+            if extra_periods.duplicated().any():
                 raise ValueError(
-                    "Additional Variables contains duplicate months."
+                    "Additional Variables contains duplicate months. "
+                    + duplicate_month_message(extra_periods)
                 )
 
+            extra_selected = extra[selected].copy()
+            extra_selected["_MonthKey"] = extra_periods.astype(str)
+
+            data["_MonthKey"] = periods.astype(str)
+
             data = data.merge(
-                extra,
+                extra_selected,
                 on="_MonthKey",
                 how="left",
                 validate="one_to_one"
             )
 
-            data.drop(
-                columns="_MonthKey",
-                inplace=True
-            )
+            data.drop(columns="_MonthKey", inplace=True)
 
         else:
             if len(extra) != len(data):
                 raise ValueError(
-                    "Without a Month/date column, both files must "
-                    "contain the same number of rows."
+                    "Without a Month/date column, both datasets "
+                    "must contain the same number of rows."
                 )
 
             for col in selected:
@@ -685,20 +639,64 @@ def prepare_dataset(
     data = data.sort_values("Month").reset_index(drop=True)
 
     if data["Month"].duplicated().any():
+        duplicate_dates = data.loc[
+            data["Month"].duplicated(keep=False),
+            "Month"
+        ].dt.strftime("%Y-%m").unique()
+
         raise ValueError(
-            "Duplicate monthly records detected."
+            "Duplicate months after merging: "
+            + ", ".join(duplicate_dates[:10])
         )
 
     return data
 
 
 # =========================================================
-# 6. LSTM MODEL
+# 6. DESCRIPTIVE STATISTICS AND ACCURACY METRICS
 # =========================================================
+
+def descriptive_statistics(data):
+    numeric_columns = [
+        col for col in data.columns
+        if col != "Month"
+        and pd.api.types.is_numeric_dtype(
+            numeric_clean(data[col])
+        )
+    ]
+
+    rows = []
+
+    for col in numeric_columns:
+        values = numeric_clean(data[col]).dropna()
+
+        if len(values) == 0:
+            continue
+
+        rows.append({
+            "Variable": col,
+            "Count": len(values),
+            "Mean": values.mean(),
+            "Standard Deviation": values.std(ddof=1)
+        })
+
+    return pd.DataFrame(rows)
+
 
 def metric_values(actual, predicted):
     actual = np.asarray(actual, dtype=float)
     predicted = np.asarray(predicted, dtype=float)
+
+    if len(actual) != len(predicted):
+        raise ValueError(
+            "Actual and predicted values must have equal lengths."
+        )
+
+    if len(actual) == 0:
+        raise ValueError("No observations available for evaluation.")
+
+    if not np.isfinite(actual).all() or not np.isfinite(predicted).all():
+        raise ValueError("Actual or predicted values contain invalid numbers.")
 
     mae = mean_absolute_error(actual, predicted)
 
@@ -706,25 +704,49 @@ def metric_values(actual, predicted):
         mean_squared_error(actual, predicted)
     )
 
+    value_range = np.max(actual) - np.min(actual)
+
+    if value_range == 0:
+        nmae = np.nan
+        nrmse = np.nan
+    else:
+        nmae = (mae / value_range) * 100
+        nrmse = (rmse / value_range) * 100
+
     nonzero = actual != 0
 
-    mape = (
-        np.mean(
+    if nonzero.any():
+        mape = np.mean(
             np.abs(
                 (actual[nonzero] - predicted[nonzero])
                 / actual[nonzero]
             )
         ) * 100
-        if nonzero.any()
-        else np.nan
-    )
+    else:
+        mape = np.nan
 
     return {
         "MAE": float(mae),
+        "NMAE": float(nmae),
         "RMSE": float(rmse),
+        "NRMSE": float(nrmse),
         "MAPE": float(mape)
     }
 
+
+def threshold_status(value):
+    if pd.isna(value):
+        return "Cannot be evaluated"
+
+    if value <= ACCEPTABLE_ERROR:
+        return "Within acceptable threshold"
+
+    return "Above acceptable threshold"
+
+
+# =========================================================
+# 7. LSTM MODEL
+# =========================================================
 
 def make_sequences(features, target_scaled, lookback, start, end):
     X, y, positions = [], [], []
@@ -776,11 +798,12 @@ def train_lstm(
     n = len(work)
     split = n - int(test_size)
 
-    if split <= lookback + 5:
+    if split <= lookback + 4:
         raise ValueError(
-            "Not enough training records for these settings."
+            "Not enough training records for the selected lookback and test settings."
         )
 
+    # Impute predictors using training information only.
     for col in selected_features:
         work[col] = work[col].ffill()
 
@@ -804,6 +827,7 @@ def train_lstm(
     x_scaler = MinMaxScaler()
     y_scaler = MinMaxScaler()
 
+    # Fit scalers on training data only.
     x_scaler.fit(raw_x[:split])
     y_scaler.fit(raw_y[:split])
 
@@ -893,14 +917,12 @@ def train_lstm(
         )
     })
 
-    # Future scenario: keep operational variables
-    # at their latest available values.
+    # Future forecast scenario:
+    # selected predictors remain at their latest known values.
     sequence_history = x_scaled.copy()
     future_predictions = []
 
-    last_date = pd.Timestamp(
-        work["Month"].iloc[-1]
-    )
+    last_date = pd.Timestamp(work["Month"].iloc[-1])
 
     future_months = pd.date_range(
         last_date + pd.offsets.MonthBegin(1),
@@ -921,21 +943,29 @@ def train_lstm(
 
         next_kwh = float(
             y_scaler.inverse_transform(
-                [[next_scaled]]
+                np.array([[next_scaled]])
             )[0, 0]
         )
 
-        next_row = sequence_history[-1].copy()
-        next_row[0] = next_scaled
+        # Convert the last feature row back to original units.
+        next_row_raw = x_scaler.inverse_transform(
+            sequence_history[-1].reshape(1, -1)
+        )[0]
+
+        # Replace the target using the predicted kWh value.
+        next_row_raw[0] = next_kwh
+
+        # Re-scale the complete row using the feature scaler.
+        next_row = x_scaler.transform(
+            next_row_raw.reshape(1, -1)
+        )[0]
 
         sequence_history = np.vstack([
             sequence_history,
             next_row
         ])
 
-        future_predictions.append(
-            max(0, next_kwh)
-        )
+        future_predictions.append(max(0, next_kwh))
 
     forecast = pd.DataFrame({
         "Month": future_months,
@@ -946,7 +976,129 @@ def train_lstm(
 
 
 # =========================================================
-# 7. SESSION STATE
+# 8. XGBOOST RESULTS AND INDEPENDENT TWO-SAMPLE T-TEST
+# =========================================================
+
+def prepare_xgboost_results(uploaded_file):
+    if uploaded_file is None:
+        return None
+
+    filename = uploaded_file.name.lower()
+
+    if filename.endswith(".csv"):
+        df = pd.read_csv(uploaded_file)
+    else:
+        df = pd.read_excel(uploaded_file)
+
+    df = clean_columns(df)
+
+    # Required columns:
+    # Month, Actual_kWh, Predicted_kWh
+    required = [
+        "Month",
+        "Actual_kWh",
+        "Predicted_kWh"
+    ]
+
+    missing = [
+        col for col in required
+        if col not in df.columns
+    ]
+
+    if missing:
+        raise ValueError(
+            "XGBoost results must contain these columns: "
+            "Month, Actual_kWh, Predicted_kWh. "
+            f"Missing: {missing}"
+        )
+
+    df["Month"] = pd.to_datetime(
+        df["Month"],
+        errors="coerce"
+    )
+
+    df["Actual_kWh"] = numeric_clean(df["Actual_kWh"])
+    df["Predicted_kWh"] = numeric_clean(df["Predicted_kWh"])
+
+    if df[required].isna().any().any():
+        raise ValueError(
+            "XGBoost results contain invalid or missing values."
+        )
+
+    if df["Month"].dt.to_period("M").duplicated().any():
+        raise ValueError(
+            "XGBoost results contain duplicate months."
+        )
+
+    df["Absolute_Error_kWh"] = np.abs(
+        df["Actual_kWh"] - df["Predicted_kWh"]
+    )
+
+    return df
+
+
+def independent_t_test(lstm_errors, xgb_errors):
+    lstm_errors = np.asarray(lstm_errors, dtype=float)
+    xgb_errors = np.asarray(xgb_errors, dtype=float)
+
+    lstm_errors = lstm_errors[np.isfinite(lstm_errors)]
+    xgb_errors = xgb_errors[np.isfinite(xgb_errors)]
+
+    if len(lstm_errors) < 2 or len(xgb_errors) < 2:
+        raise ValueError(
+            "At least two error observations per model are required."
+        )
+
+    test_result = ttest_ind(
+        lstm_errors,
+        xgb_errors,
+        equal_var=False,
+        alternative="two-sided"
+    )
+
+    t_stat = float(test_result.statistic)
+    p_value = float(test_result.pvalue)
+
+    if p_value < SIGNIFICANCE_LEVEL:
+        decision = "Reject the null hypothesis"
+        interpretation = (
+            "There is a statistically significant difference "
+            "between the mean forecasting errors of the two models."
+        )
+    else:
+        decision = "Fail to reject the null hypothesis"
+        interpretation = (
+            "There is insufficient evidence of a statistically "
+            "significant difference between the mean forecasting errors."
+        )
+
+    result = pd.DataFrame([
+        {
+            "Model": "LSTM",
+            "Number of observations": len(lstm_errors),
+            "Mean Absolute Error": np.mean(lstm_errors),
+            "Standard Deviation": np.std(lstm_errors, ddof=1)
+        },
+        {
+            "Model": "XGBoost",
+            "Number of observations": len(xgb_errors),
+            "Mean Absolute Error": np.mean(xgb_errors),
+            "Standard Deviation": np.std(xgb_errors, ddof=1)
+        }
+    ])
+
+    test_summary = {
+        "t_statistic": t_stat,
+        "p_value": p_value,
+        "decision": decision,
+        "interpretation": interpretation
+    }
+
+    return result, test_summary
+
+
+# =========================================================
+# 9. SESSION STATE
 # =========================================================
 
 defaults = {
@@ -955,7 +1107,8 @@ defaults = {
     "prepared_df": None,
     "evaluation_result": None,
     "forecast_result": None,
-    "last_preparation_signature": None
+    "xgb_result": None,
+    "comparison_result": None
 }
 
 for key, value in defaults.items():
@@ -968,8 +1121,13 @@ def set_extra_selection(columns, value):
         st.session_state[f"extra_{column}"] = value
 
 
+def set_predictor_selection(columns, value):
+    for column in columns:
+        st.session_state[f"predictor_{column}"] = value
+
+
 # =========================================================
-# 8. SIDEBAR
+# 10. SIDEBAR
 # =========================================================
 
 with st.sidebar:
@@ -994,19 +1152,19 @@ with st.sidebar:
         [
             "Home",
             "Forecast & Evaluation",
+            "Model Comparison",
             "How to Use",
             "About"
-        ],
-        label_visibility="visible"
+        ]
     )
 
     st.markdown("---")
 
     st.markdown(
-        """
+        f"""
         <div style="font-size:12px;color:#A9BDCF;line-height:1.8;">
             MONTHLY ELECTRICITY FORECASTING<br>
-            <b style="color:white;">Version 4.0</b>
+            <b style="color:white;">Version {APP_VERSION}</b>
         </div>
         """,
         unsafe_allow_html=True
@@ -1014,7 +1172,7 @@ with st.sidebar:
 
 
 # =========================================================
-# 9. HOME DASHBOARD
+# 11. HOME DASHBOARD
 # =========================================================
 
 if page == "Home":
@@ -1052,8 +1210,8 @@ if page == "Home":
         with c3:
             info_card(
                 "EVALUATION",
-                "3 Metrics",
-                "MAE, RMSE, and MAPE"
+                "5 Metrics",
+                "MAE, NMAE, RMSE, NRMSE, MAPE"
             )
 
     else:
@@ -1081,13 +1239,15 @@ if page == "Home":
             )
 
         with c4:
+            predictor_count = len([
+                col for col in prepared.columns
+                if col not in ["Month", "Consumption_kWh"]
+                and numeric_clean(prepared[col]).notna().any()
+            ])
+
             info_card(
                 "PREDICTORS",
-                str(len([
-                    c for c in prepared.columns
-                    if c not in ["Month", "Consumption_kWh"]
-                    and numeric_clean(prepared[c]).notna().any()
-                ])),
+                str(predictor_count),
                 "Numeric additional variables"
             )
 
@@ -1188,17 +1348,15 @@ if page == "Home":
         columns = list(main_df.columns)
 
         month_candidates = [
-            c for c in columns
-            if "month" in c.lower()
-            or "date" in c.lower()
+            col for col in columns
+            if "month" in col.lower() or "date" in col.lower()
         ]
 
         year_candidates = find_year_columns(columns)
 
         target_candidates = [
-            c for c in columns
-            if "kwh" in c.lower()
-            or "consumption" in c.lower()
+            col for col in columns
+            if "kwh" in col.lower() or "consumption" in col.lower()
         ]
 
         a, b, c = st.columns(3)
@@ -1223,11 +1381,9 @@ if page == "Home":
                 )
             else:
                 year_col = None
-                st.selectbox(
-                    "Separate Year column",
-                    ["Not required / inferred from date"],
-                    disabled=True,
-                    key="no_main_year"
+                st.caption(
+                    "No separate Year column detected. "
+                    "The date column must contain the year."
                 )
 
         with c:
@@ -1243,7 +1399,6 @@ if page == "Home":
                 key="main_target_column"
             )
 
-        # Additional variables
         extra_df = st.session_state.extra_df
 
         extra_month_col = None
@@ -1273,13 +1428,10 @@ if page == "Home":
 
             extra_month_candidates = [
                 col for col in extra_cols
-                if "month" in col.lower()
-                or "date" in col.lower()
+                if "month" in col.lower() or "date" in col.lower()
             ]
 
-            extra_year_candidates = find_year_columns(
-                extra_cols
-            )
+            extra_year_candidates = find_year_columns(extra_cols)
 
             excluded = set(
                 extra_month_candidates + extra_year_candidates
@@ -1289,8 +1441,7 @@ if page == "Home":
                 col for col in extra_cols
                 if str(col).startswith("_Source_")
                 or str(col).strip().lower() in {
-                    "unnamed: 0",
-                    "index"
+                    "unnamed: 0", "index"
                 }
             ])
 
@@ -1385,7 +1536,7 @@ if page == "Home":
 
         section_title(
             "04 / Prepare your dataset",
-            "Validate the monthly records before model training."
+            "Validate monthly records before model training."
         )
 
         if st.button(
@@ -1409,6 +1560,7 @@ if page == "Home":
                 st.session_state.prepared_df = prepared
                 st.session_state.evaluation_result = None
                 st.session_state.forecast_result = None
+                st.session_state.comparison_result = None
 
                 st.success(
                     "Your dataset is ready for forecasting."
@@ -1477,6 +1629,15 @@ if page == "Home":
                 "All months in the covered period are present."
             )
 
+        st.subheader("Descriptive statistics")
+
+        descriptive = descriptive_statistics(prepared)
+
+        st.dataframe(
+            descriptive,
+            use_container_width=True
+        )
+
         with st.expander(
             "View prepared dataset",
             expanded=False
@@ -1500,7 +1661,7 @@ if page == "Home":
 
 
 # =========================================================
-# 10. FORECAST AND EVALUATION
+# 12. FORECAST AND EVALUATION
 # =========================================================
 
 elif page == "Forecast & Evaluation":
@@ -1518,11 +1679,6 @@ elif page == "Forecast & Evaluation":
             "No prepared dataset found. Go to Home and prepare your data first."
         )
         st.stop()
-
-    section_title(
-        "Dataset information",
-        "The model will use the prepared monthly records below."
-    )
 
     a, b, c = st.columns(3)
 
@@ -1562,7 +1718,7 @@ elif page == "Forecast & Evaluation":
 
     section_title(
         "01 / Predictor selection",
-        "Choose the operational variables that will be used as LSTM inputs."
+        "Choose operational variables to use as LSTM inputs."
     )
 
     selected_features = []
@@ -1575,20 +1731,18 @@ elif page == "Forecast & Evaluation":
             st.button(
                 "Select all",
                 key="select_all_predictors",
-                on_click=set_extra_selection,
-                args=([], True)
+                on_click=set_predictor_selection,
+                args=(possible_features, True)
             )
 
         with s2:
             st.button(
                 "Clear all",
                 key="clear_all_predictors",
-                on_click=set_extra_selection,
-                args=([], False)
+                on_click=set_predictor_selection,
+                args=(possible_features, False)
             )
 
-        # Use separate predictor callback to avoid changing
-        # the additional-variable checkbox state.
         predictor_columns = st.columns(3)
 
         for i, feature in enumerate(possible_features):
@@ -1613,16 +1767,6 @@ elif page == "Forecast & Evaluation":
                 f"{len(selected_features)} / {len(possible_features)}"
             )
 
-        if selected_features:
-            st.caption(
-                "Selected: " + ", ".join(selected_features)
-            )
-        else:
-            st.caption(
-                "No additional predictors selected. "
-                "Historical kWh will be used."
-            )
-
     else:
         st.info(
             "No numeric operational predictors available. "
@@ -1633,8 +1777,15 @@ elif page == "Forecast & Evaluation":
 
     section_title(
         "02 / Model configuration",
-        "Adjust the LSTM training and forecasting settings."
+        "The available settings are based on your uploaded dataset."
     )
+
+    n_records = len(data)
+
+    # Dynamic lookback limit based on available observations.
+    max_lookback = max(2, n_records - 7)
+
+    default_lookback = min(12, max_lookback)
 
     a, b, c = st.columns(3)
 
@@ -1642,16 +1793,19 @@ elif page == "Forecast & Evaluation":
         lookback = st.number_input(
             "Lookback window (months)",
             min_value=2,
-            max_value=24,
-            value=12,
+            max_value=max_lookback,
+            value=default_lookback,
             step=1
         )
 
     with b:
-        max_test = max(
-            1,
-            len(data) - int(lookback) - 6
-        )
+        max_test = n_records - int(lookback) - 5
+
+        if max_test < 1:
+            st.error(
+                "Not enough observations for the selected lookback."
+            )
+            st.stop()
 
         default_test = min(6, max_test)
 
@@ -1664,10 +1818,11 @@ elif page == "Forecast & Evaluation":
         )
 
     with c:
-        horizon = st.selectbox(
-            "Forecast horizon",
-            [1, 2, 3, 6, 9, 12],
-            index=5
+        horizon = st.number_input(
+            "Forecast horizon (months)",
+            min_value=1,
+            value=12,
+            step=1
         )
 
     d, e, f = st.columns(3)
@@ -1676,7 +1831,7 @@ elif page == "Forecast & Evaluation":
         epochs = st.number_input(
             "Maximum epochs",
             min_value=10,
-            max_value=300,
+            max_value=500,
             value=100,
             step=10
         )
@@ -1684,7 +1839,7 @@ elif page == "Forecast & Evaluation":
     with e:
         units = st.selectbox(
             "LSTM units",
-            [16, 24, 32, 48, 64],
+            [16, 24, 32, 48, 64, 96, 128],
             index=3
         )
 
@@ -1722,7 +1877,7 @@ elif page == "Forecast & Evaluation":
     ):
 
         try:
-            if len(data) <= int(lookback) + int(test_size) + 5:
+            if len(data) <= int(lookback) + int(test_size) + 4:
                 raise ValueError(
                     "Not enough records for the selected settings. "
                     "Reduce the lookback or test period."
@@ -1752,15 +1907,14 @@ elif page == "Forecast & Evaluation":
             }
 
             st.session_state.forecast_result = forecast
+            st.session_state.comparison_result = None
 
             st.success(
                 "Model training and forecast generation completed."
             )
 
         except Exception as exc:
-            st.error(
-                f"Forecasting failed: {exc}"
-            )
+            st.error(f"Forecasting failed: {exc}")
 
     result = st.session_state.evaluation_result
     forecast = st.session_state.forecast_result
@@ -1771,62 +1925,90 @@ elif page == "Forecast & Evaluation":
 
         section_title(
             "03 / Model performance",
-            "Evaluation results for the selected historical test period."
+            "Five forecasting accuracy metrics for the historical test period."
         )
 
         metrics = result["metrics"]
 
-        m1, m2, m3 = st.columns(3)
+        metric_columns = st.columns(5)
 
-        with m1:
-            metric_card(
-                "MAE",
-                f"{metrics['MAE']:,.2f} kWh",
-                "Mean Absolute Error"
-            )
+        metric_info = [
+            ("MAE", metrics["MAE"], "kWh"),
+            ("NMAE", metrics["NMAE"], "%"),
+            ("RMSE", metrics["RMSE"], "kWh"),
+            ("NRMSE", metrics["NRMSE"], "%"),
+            ("MAPE", metrics["MAPE"], "%")
+        ]
 
-        with m2:
-            metric_card(
-                "RMSE",
-                f"{metrics['RMSE']:,.2f} kWh",
-                "Root Mean Squared Error"
-            )
+        for col, (name, value, unit) in zip(
+            metric_columns,
+            metric_info
+        ):
+            with col:
+                display_value = (
+                    "N/A" if pd.isna(value)
+                    else f"{value:,.2f} {unit}"
+                )
 
-        with m3:
-            metric_card(
-                "MAPE",
-                (
-                    "N/A"
-                    if np.isnan(metrics["MAPE"])
-                    else f"{metrics['MAPE']:.2f}%"
-                ),
-                "Mean Absolute Percentage Error"
-            )
+                metric_card(
+                    name,
+                    display_value,
+                    "Forecasting accuracy metric"
+                )
+
+        st.markdown("#### 5% acceptable error threshold")
+
+        threshold_rows = []
+
+        for name in ["NMAE", "NRMSE", "MAPE"]:
+            value = metrics[name]
+
+            threshold_rows.append({
+                "Metric": name,
+                "Result (%)": value,
+                "Acceptable Threshold (%)": ACCEPTABLE_ERROR,
+                "Assessment": threshold_status(value)
+            })
+
+        st.dataframe(
+            pd.DataFrame(threshold_rows),
+            use_container_width=True
+        )
+
+        st.caption(
+            "The 5% threshold is applied to percentage-based error metrics. "
+            "MAE and RMSE are expressed in kWh."
+        )
 
         with st.expander(
             "How to interpret the evaluation metrics"
         ):
-
             st.markdown("""
             **MAE — Mean Absolute Error**
 
-            The average absolute difference between actual and
-            predicted electricity consumption. It is expressed
-            in kWh. Lower values indicate better performance.
+            Average absolute difference between actual and predicted
+            electricity consumption, expressed in kWh.
 
-            **RMSE — Root Mean Squared Error**
+            **NMAE — Normalized Mean Absolute Error**
 
-            Measures prediction error while giving greater weight
-            to larger errors. It is also expressed in kWh.
-            Lower values indicate better performance.
+            MAE divided by the range of actual test values, multiplied
+            by 100.
+
+            **RMSE — Root Mean Square Error**
+
+            Square root of the average squared forecasting errors,
+            expressed in kWh.
+
+            **NRMSE — Normalized Root Mean Square Error**
+
+            RMSE divided by the range of actual test values, multiplied
+            by 100.
 
             **MAPE — Mean Absolute Percentage Error**
 
-            Measures the average absolute percentage error.
-            It is not defined when actual consumption is zero.
-
-            The metrics describe the selected historical test period.
-            They do not guarantee future accuracy.
+            Average absolute percentage difference between actual
+            and predicted values. Zero actual values are excluded
+            from the calculation.
             """)
 
         st.markdown("---")
@@ -1873,10 +2055,7 @@ elif page == "Forecast & Evaluation":
             template="plotly_white",
             height=430,
             hovermode="x unified",
-            legend=dict(
-                orientation="h",
-                y=1.12
-            ),
+            legend=dict(orientation="h", y=1.12),
             margin=dict(l=20, r=20, t=65, b=20)
         )
 
@@ -1928,10 +2107,7 @@ elif page == "Forecast & Evaluation":
             template="plotly_white",
             height=450,
             hovermode="x unified",
-            legend=dict(
-                orientation="h",
-                y=1.12
-            ),
+            legend=dict(orientation="h", y=1.12),
             margin=dict(l=20, r=20, t=65, b=20)
         )
 
@@ -1952,9 +2128,7 @@ elif page == "Forecast & Evaluation":
         with d1:
             st.download_button(
                 "Download forecast CSV",
-                forecast.to_csv(
-                    index=False
-                ).encode("utf-8"),
+                forecast.to_csv(index=False).encode("utf-8"),
                 "lstm_monthly_forecast.csv",
                 "text/csv",
                 use_container_width=True
@@ -1963,9 +2137,7 @@ elif page == "Forecast & Evaluation":
         with d2:
             st.download_button(
                 "Download test results CSV",
-                evaluation.to_csv(
-                    index=False
-                ).encode("utf-8"),
+                evaluation.to_csv(index=False).encode("utf-8"),
                 "lstm_test_results.csv",
                 "text/csv",
                 use_container_width=True
@@ -1973,7 +2145,277 @@ elif page == "Forecast & Evaluation":
 
 
 # =========================================================
-# 11. HOW TO USE
+# 13. MODEL COMPARISON
+# =========================================================
+
+elif page == "Model Comparison":
+
+    header(
+        "Compare LSTM and XGBoost performance.",
+        "Upload the XGBoost test results to compare forecasting errors.",
+        "STATISTICAL ANALYSIS"
+    )
+
+    lstm_result = st.session_state.evaluation_result
+
+    if lstm_result is None:
+        st.warning(
+            "Train the LSTM model first in Forecast & Evaluation."
+        )
+        st.stop()
+
+    lstm_eval = lstm_result["evaluation"].copy()
+
+    section_title(
+        "01 / LSTM test results",
+        "These are the test results generated by this application."
+    )
+
+    st.dataframe(
+        lstm_eval,
+        use_container_width=True
+    )
+
+    st.markdown("---")
+
+    section_title(
+        "02 / Upload XGBoost test results",
+        "Use the same test months used by the LSTM model."
+    )
+
+    st.info(
+        "Required columns: Month, Actual_kWh, Predicted_kWh. "
+        "The application will calculate the XGBoost absolute errors."
+    )
+
+    xgb_file = st.file_uploader(
+        "Upload XGBoost test results (CSV or Excel)",
+        type=["csv", "xlsx", "xls"],
+        key="xgb_results_upload"
+    )
+
+    if xgb_file is not None:
+        try:
+            xgb_df = prepare_xgboost_results(xgb_file)
+            st.session_state.xgb_result = xgb_df
+
+            st.success(
+                f"XGBoost results loaded: {len(xgb_df)} observations."
+            )
+
+        except Exception as exc:
+            st.session_state.xgb_result = None
+            st.error(f"XGBoost file error: {exc}")
+
+    xgb_df = st.session_state.xgb_result
+
+    if xgb_df is not None:
+
+        st.markdown("---")
+
+        # Align test observations by month.
+        lstm_compare = lstm_eval.copy()
+        xgb_compare = xgb_df.copy()
+
+        lstm_compare["Month"] = pd.to_datetime(
+            lstm_compare["Month"]
+        ).dt.to_period("M")
+
+        xgb_compare["Month"] = pd.to_datetime(
+            xgb_compare["Month"]
+        ).dt.to_period("M")
+
+        common_months = sorted(
+            set(lstm_compare["Month"])
+            .intersection(set(xgb_compare["Month"]))
+        )
+
+        if len(common_months) < 2:
+            st.error(
+                "At least two matching test months are required "
+                "for statistical comparison."
+            )
+            st.stop()
+
+        lstm_aligned = lstm_compare[
+            lstm_compare["Month"].isin(common_months)
+        ].sort_values("Month")
+
+        xgb_aligned = xgb_compare[
+            xgb_compare["Month"].isin(common_months)
+        ].sort_values("Month")
+
+        # Ensure actual consumption values are consistent for each month.
+        merged_actuals = lstm_aligned[
+            ["Month", "Actual_kWh"]
+        ].merge(
+            xgb_aligned[["Month", "Actual_kWh"]],
+            on="Month",
+            suffixes=("_LSTM", "_XGB")
+        )
+
+        if not np.allclose(
+            merged_actuals["Actual_kWh_LSTM"],
+            merged_actuals["Actual_kWh_XGB"],
+            rtol=1e-5,
+            atol=1e-5
+        ):
+            st.error(
+                "The actual kWh values do not match between the LSTM "
+                "and XGBoost files. Use the same actual test data."
+            )
+            st.stop()
+
+        lstm_errors = lstm_aligned[
+            "Absolute_Error_kWh"
+        ].to_numpy()
+
+        xgb_errors = xgb_aligned[
+            "Absolute_Error_kWh"
+        ].to_numpy()
+
+        lstm_actual = lstm_aligned["Actual_kWh"].to_numpy()
+        lstm_predicted = lstm_aligned["Predicted_kWh"].to_numpy()
+
+        xgb_actual = xgb_aligned["Actual_kWh"].to_numpy()
+        xgb_predicted = xgb_aligned["Predicted_kWh"].to_numpy()
+
+        lstm_metrics = metric_values(
+            lstm_actual,
+            lstm_predicted
+        )
+
+        xgb_metrics = metric_values(
+            xgb_actual,
+            xgb_predicted
+        )
+
+        section_title(
+            "03 / Forecasting accuracy comparison",
+            f"Both models are evaluated using {len(common_months)} matching test months."
+        )
+
+        comparison_metrics = pd.DataFrame([
+            {"Model": "LSTM", **lstm_metrics},
+            {"Model": "XGBoost", **xgb_metrics}
+        ])
+
+        st.dataframe(
+            comparison_metrics,
+            use_container_width=True
+        )
+
+        st.markdown("---")
+
+        section_title(
+            "04 / Descriptive statistics of forecasting errors",
+            "Mean and sample standard deviation of absolute errors."
+        )
+
+        descriptive_errors = pd.DataFrame([
+            {
+                "Model": "LSTM",
+                "Number of observations": len(lstm_errors),
+                "Mean Absolute Error": np.mean(lstm_errors),
+                "Standard Deviation": np.std(lstm_errors, ddof=1)
+            },
+            {
+                "Model": "XGBoost",
+                "Number of observations": len(xgb_errors),
+                "Mean Absolute Error": np.mean(xgb_errors),
+                "Standard Deviation": np.std(xgb_errors, ddof=1)
+            }
+        ])
+
+        st.dataframe(
+            descriptive_errors,
+            use_container_width=True
+        )
+
+        st.markdown("---")
+
+        section_title(
+            "05 / Independent Two-Sample t-Test",
+            "Two-tailed test using a 0.05 level of significance."
+        )
+
+        try:
+            descriptive_test, test_summary = independent_t_test(
+                lstm_errors,
+                xgb_errors
+            )
+
+            st.dataframe(
+                descriptive_test,
+                use_container_width=True
+            )
+
+            t1, t2 = st.columns(2)
+
+            with t1:
+                st.metric(
+                    "t-statistic",
+                    f"{test_summary['t_statistic']:.4f}"
+                )
+
+            with t2:
+                st.metric(
+                    "p-value",
+                    f"{test_summary['p_value']:.6f}"
+                )
+
+            st.write(
+                f"**Significance level:** {SIGNIFICANCE_LEVEL}"
+            )
+
+            st.write(
+                f"**Decision:** {test_summary['decision']}"
+            )
+
+            st.info(test_summary["interpretation"])
+
+            st.caption(
+                "The application uses Welch's independent two-sample "
+                "t-test, which does not assume equal population variances."
+            )
+
+            st.session_state.comparison_result = {
+                "metrics": comparison_metrics,
+                "descriptive": descriptive_test,
+                "t_test": test_summary
+            }
+
+        except Exception as exc:
+            st.error(
+                f"Statistical test could not be completed: {exc}"
+            )
+
+        st.markdown("---")
+
+        section_title(
+            "06 / Export comparison results",
+            "Download the model comparison and statistical results."
+        )
+
+        st.download_button(
+            "Download model comparison CSV",
+            comparison_metrics.to_csv(index=False).encode("utf-8"),
+            "lstm_xgboost_metrics_comparison.csv",
+            "text/csv",
+            use_container_width=True
+        )
+
+        st.download_button(
+            "Download descriptive statistics CSV",
+            descriptive_errors.to_csv(index=False).encode("utf-8"),
+            "forecasting_error_descriptive_statistics.csv",
+            "text/csv",
+            use_container_width=True
+        )
+
+
+# =========================================================
+# 14. HOW TO USE
 # =========================================================
 
 elif page == "How to Use":
@@ -2004,9 +2446,9 @@ elif page == "How to Use":
     section_title("Step 3 / Choose additional variables")
 
     st.markdown("""
-    Select only the additional variables you want to include
-    in the prepared dataset. You can select all, select a few,
-    or clear the selection.
+    Select the operational variables you want to include in the
+    prepared dataset. You can select all, select a few, or clear
+    the selection.
     """)
 
     section_title("Step 4 / Configure the LSTM")
@@ -2016,11 +2458,28 @@ elif page == "How to Use":
     period, test period, forecast horizon, and LSTM settings.
     """)
 
-    section_title("Step 5 / Review and download results")
+    section_title("Step 5 / Review model performance")
 
     st.markdown("""
-    Review MAE, RMSE, MAPE, historical test results, and future
-    monthly forecasts. Download the CSV files when needed.
+    Review MAE, NMAE, RMSE, NRMSE, and MAPE. The percentage-based
+    metrics are also assessed against the 5% research-defined
+    acceptable error threshold.
+    """)
+
+    section_title("Step 6 / Compare LSTM and XGBoost")
+
+    st.markdown("""
+    Open Model Comparison and upload the XGBoost test results.
+    The file must contain Month, Actual_kWh, and Predicted_kWh.
+    Use the same test months and actual consumption values for
+    both models.
+    """)
+
+    section_title("Step 7 / Review and download results")
+
+    st.markdown("""
+    Review the descriptive statistics and Independent Two-Sample
+    t-Test results. Download the generated CSV outputs when needed.
     """)
 
     st.markdown("---")
@@ -2044,7 +2503,7 @@ elif page == "How to Use":
 
 
 # =========================================================
-# 12. ABOUT
+# 15. ABOUT
 # =========================================================
 
 elif page == "About":
@@ -2079,11 +2538,19 @@ elif page == "About":
     section_title("Model evaluation")
 
     st.markdown("""
-    The application reports three evaluation metrics:
+    The application reports five forecasting accuracy metrics:
 
     - Mean Absolute Error (MAE)
-    - Root Mean Squared Error (RMSE)
+    - Normalized Mean Absolute Error (NMAE)
+    - Root Mean Square Error (RMSE)
+    - Normalized Root Mean Square Error (NRMSE)
     - Mean Absolute Percentage Error (MAPE)
+
+    Percentage-based error metrics are assessed against a
+    5% acceptable error threshold.
+
+    LSTM and XGBoost forecasting errors can be compared using
+    an Independent Two-Sample t-Test at a 0.05 significance level.
     """)
 
     section_title("Responsible use")
