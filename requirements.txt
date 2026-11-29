@@ -1,10 +1,8 @@
-
 streamlit
-tensorflow
 pandas
 numpy
-scikit-learn
 plotly
+scikit-learn
 openpyxl
 xlrd
-
+tensorflow
