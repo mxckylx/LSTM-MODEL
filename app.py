@@ -36,7 +36,7 @@ div[data-testid="stMetric"] {background:white;padding:13px;border:1px solid #e5e
 </style>
 """, unsafe_allow_html=True)
 
-APP_VERSION = "2.4"
+APP_VERSION = "2.5"
 MONTH_LOOKUP = {m.lower(): i for i, m in enumerate(month_name) if m}
 MONTH_LOOKUP.update({m[:3].lower(): i for i, m in enumerate(month_name) if m})
 
@@ -237,6 +237,10 @@ def prepare_dataset(main_df, month_col, target_col, year_col=None,
                 clean_columns(extra_df), extra_month_col, extra_year_col
             )
             extra.insert(0, "_MonthKey", extra_periods.astype(str))
+            # The month/year columns are matching keys only. Remove them before
+            # merging so pandas does not rename the main "Month" column to
+            # "Month_x"/"Month_y", which later breaks sorting and model pages.
+            extra.drop(columns=key_columns, inplace=True, errors="ignore")
             data["_MonthKey"] = periods.astype(str)
             if extra["_MonthKey"].duplicated().any():
                 raise ValueError("Additional Variables contains duplicate months.")
