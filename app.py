@@ -36,7 +36,7 @@ div[data-testid="stMetric"] {background:white;padding:13px;border:1px solid #e5e
 </style>
 """, unsafe_allow_html=True)
 
-APP_VERSION = "2.2"
+APP_VERSION = "2.4"
 MONTH_LOOKUP = {m.lower(): i for i, m in enumerate(month_name) if m}
 MONTH_LOOKUP.update({m[:3].lower(): i for i, m in enumerate(month_name) if m})
 
@@ -107,6 +107,16 @@ def read_files(files):
         combined[col] = combined[col].replace(r"^\\s*$", np.nan, regex=True).ffill()
 
     return combined
+
+
+def find_year_columns(columns):
+    """Return only clearly named year columns, never operational variables."""
+    matches = []
+    for col in columns:
+        normalized = re.sub(r"[^a-z0-9]", "", str(col).lower())
+        if normalized in {"year", "yyyy", "calendar year", "yearvalue"}:
+            matches.append(col)
+    return matches
 
 
 def numeric_clean(series):
@@ -181,7 +191,8 @@ def parse_months(df, month_col, year_col=None):
 
 
 def prepare_dataset(main_df, month_col, target_col, year_col=None,
-                    extra_df=None, extra_month_col=None, extra_year_col=None):
+                    extra_df=None, extra_month_col=None, extra_year_col=None,
+                    extra_selected_columns=None):
     main = clean_columns(main_df)
     periods = parse_months(main, month_col, year_col)
     target = numeric_clean(main[target_col])
@@ -208,9 +219,23 @@ def prepare_dataset(main_df, month_col, target_col, year_col=None,
 
     if extra_df is not None:
         extra = clean_columns(extra_df)
+        selected = list(extra_selected_columns or [])
+        missing_selected = [c for c in selected if c not in extra.columns]
+        if missing_selected:
+            raise ValueError(f"Selected additional columns were not found: {missing_selected}")
+
+        # Keep only the variables explicitly checked by the user.
+        key_columns = []
         if extra_month_col:
-            extra_periods = parse_months(extra, extra_month_col, extra_year_col)
-            extra = extra.drop(columns=[extra_month_col] + ([extra_year_col] if extra_year_col else []))
+            key_columns.append(extra_month_col)
+        if extra_year_col:
+            key_columns.append(extra_year_col)
+        extra = extra[key_columns + selected].copy()
+
+        if extra_month_col:
+            extra_periods = parse_months(
+                clean_columns(extra_df), extra_month_col, extra_year_col
+            )
             extra.insert(0, "_MonthKey", extra_periods.astype(str))
             data["_MonthKey"] = periods.astype(str)
             if extra["_MonthKey"].duplicated().any():
@@ -219,10 +244,12 @@ def prepare_dataset(main_df, month_col, target_col, year_col=None,
             data.drop(columns="_MonthKey", inplace=True)
         else:
             if len(extra) != len(data):
-                raise ValueError("Without a Month column, the additional file must have the same number of rows as the main file.")
-            for col in extra.columns:
-                if col not in data.columns:
-                    data[col] = extra[col].to_numpy()
+                raise ValueError(
+                    "Without a Month/date column, the additional file must have the same number "
+                    "of rows as the main file. Add Month and Year columns to match by date."
+                )
+            for col in selected:
+                data[col] = extra[col].to_numpy()
 
     data = data.sort_values("Month").reset_index(drop=True)
     if data["Month"].duplicated().any():
@@ -365,6 +392,12 @@ def train_lstm(data, selected_features, lookback, test_size, epochs, units, drop
     return model, metrics, evaluation, forecast, history
 
 
+def set_extra_column_selection(columns, selected):
+    """Callback used by the Select all / Clear all buttons."""
+    for column in columns:
+        st.session_state[f"include_extra_{column}"] = selected
+
+
 def header(title, subtitle):
     st.markdown(f'<div class="hero"><h1>{title}</h1><p>{subtitle}</p></div>', unsafe_allow_html=True)
 
@@ -452,25 +485,42 @@ if page == "Home":
 
         columns = list(main_df.columns)
         month_candidates = [c for c in columns if "month" in c.lower() or "date" in c.lower()]
-        year_candidates = [c for c in columns if c.lower() == "year" or "year" in c.lower()]
+        year_candidates = find_year_columns(columns)
 
         # Year coverage is calculated after the user selects the actual date/year columns.
         target_candidates = [c for c in columns if "kwh" in c.lower() or "consumption" in c.lower()]
 
         c1, c2, c3 = st.columns(3)
         with c1:
-            month_col = st.selectbox("Month/date column", columns,
-                                     index=columns.index(month_candidates[0]) if month_candidates else 0)
+            month_col = st.selectbox(
+                "Month/date column", columns,
+                index=columns.index(month_candidates[0]) if month_candidates else 0,
+                key="main_month_column",
+            )
         with c2:
-            year_options = ["None"] + columns
-            year_default = year_candidates[0] if year_candidates else "None"
-            year_col_choice = st.selectbox("Separate Year column (if needed)", year_options,
-                                           index=year_options.index(year_default))
-            year_col = None if year_col_choice == "None" else year_col_choice
+            if year_candidates:
+                year_col = st.selectbox(
+                    "Separate Year column (if needed)",
+                    year_candidates,
+                    index=0,
+                    key="main_year_column",
+                    help="Only columns explicitly named Year are listed here.",
+                )
+            else:
+                year_col = None
+                st.selectbox(
+                    "Separate Year column (if needed)",
+                    ["Not needed — infer from date/month or worksheet"],
+                    disabled=True,
+                    key="main_year_column_not_needed",
+                )
         with c3:
             target_default = target_candidates[0] if target_candidates else columns[-1]
-            target_col = st.selectbox("Electricity consumption (kWh)", columns,
-                                      index=columns.index(target_default))
+            target_col = st.selectbox(
+                "Electricity consumption (kWh)", columns,
+                index=columns.index(target_default),
+                key="main_target_column",
+            )
 
         try:
             selected_periods = parse_months(main_df, month_col, year_col)
@@ -491,6 +541,7 @@ if page == "Home":
         extra_df = st.session_state.get("extra_df")
         extra_month_col = None
         extra_year_col = None
+        selected_extra_columns = []
         if extra_df is not None:
             st.markdown("### Preview additional variables")
             st.caption(
@@ -499,18 +550,97 @@ if page == "Home":
             st.dataframe(extra_df, use_container_width=True, height=420)
             extra_cols = list(extra_df.columns)
             extra_month_candidates = [c for c in extra_cols if "month" in c.lower() or "date" in c.lower()]
-            extra_year_candidates = [c for c in extra_cols if "year" in c.lower()]
+            extra_year_candidates = find_year_columns(extra_cols)
+
+            # Checklist: upload the complete additional workbook, then choose which
+            # variable columns are allowed into the prepared modeling dataset.
+            excluded_extra_keys = set(extra_month_candidates + extra_year_candidates)
+            excluded_extra_keys.update(
+                c for c in extra_cols
+                if str(c).startswith("_Source_") or str(c).strip().lower() in {"unnamed: 0", "index"}
+            )
+            extra_variable_candidates = [
+                c for c in extra_cols
+                if c not in excluded_extra_keys
+                and numeric_clean(extra_df[c]).notna().any()
+            ]
+
+            st.markdown("#### Choose which additional variables to include")
+            st.caption(
+                "The whole file is uploaded and previewed, but only checked variables will be added "
+                "to the prepared dataset and offered as model predictors."
+            )
+            if extra_variable_candidates:
+                for column in extra_variable_candidates:
+                    state_key = f"include_extra_{column}"
+                    if state_key not in st.session_state:
+                        st.session_state[state_key] = True
+
+                select_all_col, clear_all_col, selected_count_col = st.columns([1, 1, 2])
+                with select_all_col:
+                    st.button(
+                        "Select all",
+                        key="select_all_extra_variables",
+                        on_click=set_extra_column_selection,
+                        args=(extra_variable_candidates, True),
+                    )
+                with clear_all_col:
+                    st.button(
+                        "Clear all",
+                        key="clear_all_extra_variables",
+                        on_click=set_extra_column_selection,
+                        args=(extra_variable_candidates, False),
+                    )
+
+                checklist_cols = st.columns(2)
+                selected_extra_columns = []
+                for idx, column in enumerate(extra_variable_candidates):
+                    with checklist_cols[idx % 2]:
+                        st.checkbox(
+                            str(column),
+                            key=f"include_extra_{column}",
+                            help="Include this variable in the prepared dataset. You can still choose whether to use it for model training later.",
+                        )
+                    if st.session_state.get(f"include_extra_{column}", False):
+                        selected_extra_columns.append(column)
+
+                with selected_count_col:
+                    st.metric(
+                        "Variables selected",
+                        f"{len(selected_extra_columns)} / {len(extra_variable_candidates)}",
+                    )
+            else:
+                selected_extra_columns = []
+                st.info("No numeric additional-variable columns were detected for the checklist.")
+
+            st.session_state.selected_extra_columns = selected_extra_columns
+
             if extra_month_candidates:
                 ec1, ec2 = st.columns(2)
                 with ec1:
-                    extra_month_col = st.selectbox("Additional file Month/date column", extra_cols,
-                                                    index=extra_cols.index(extra_month_candidates[0]))
+                    extra_month_col = st.selectbox(
+                        "Additional file Month/date column",
+                        extra_cols,
+                        index=extra_cols.index(extra_month_candidates[0]),
+                        key="additional_month_column",
+                    )
                 with ec2:
-                    ey_options = ["None"] + extra_cols
-                    ey_default = extra_year_candidates[0] if extra_year_candidates else "None"
-                    ey_choice = st.selectbox("Additional file Year column", ey_options,
-                                             index=ey_options.index(ey_default))
-                    extra_year_col = None if ey_choice == "None" else ey_choice
+                    if extra_year_candidates:
+                        extra_year_col = st.selectbox(
+                            "Additional file Year column",
+                            extra_year_candidates,
+                            index=0,
+                            key="additional_year_column",
+                            help="Only columns explicitly named Year are listed here.",
+                        )
+                    else:
+                        extra_year_col = None
+                        st.selectbox(
+                            "Additional file Year column",
+                            ["Not needed — infer from date/month or worksheet"],
+                            disabled=True,
+                            key="additional_year_column_not_needed",
+                        )
                 try:
                     extra_periods = parse_months(extra_df, extra_month_col, extra_year_col)
                     extra_year_counts = pd.Series(extra_periods.year).value_counts().sort_index()
@@ -534,8 +664,11 @@ if page == "Home":
 
         if st.button("Validate and Prepare Dataset", type="primary", use_container_width=True):
             try:
-                prepared = prepare_dataset(main_df, month_col, target_col, year_col,
-                                           extra_df, extra_month_col, extra_year_col)
+                prepared = prepare_dataset(
+                    main_df, month_col, target_col, year_col,
+                    extra_df, extra_month_col, extra_year_col,
+                    selected_extra_columns,
+                )
                 st.session_state.prepared_df = prepared
                 st.session_state.evaluation_result = None
                 st.session_state.forecast_result = None
