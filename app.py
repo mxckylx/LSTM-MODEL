@@ -21,9 +21,10 @@ st.set_page_config(
     initial_sidebar_state="expanded"
 )
 
-APP_VERSION = "5.0"
+APP_VERSION = "5.1"
 SIGNIFICANCE_LEVEL = 0.05
 ACCEPTABLE_ERROR = 5.0
+RANDOM_SEED = 42
 
 MONTH_LOOKUP = {
     m.lower(): i
@@ -781,6 +782,16 @@ def train_lstm(
         from tensorflow.keras.callbacks import EarlyStopping
         from tensorflow.keras.optimizers import Adam
 
+        # Make TensorFlow/Keras training reproducible across reruns.
+        tf.keras.utils.set_random_seed(RANDOM_SEED)
+
+        try:
+            tf.config.experimental.enable_op_determinism()
+        except Exception:
+            # Some TensorFlow versions/devices may not support every
+            # deterministic operation. The fixed seed is still applied.
+            pass
+
     except Exception as exc:
         raise RuntimeError(
             "TensorFlow could not be loaded. "
@@ -854,6 +865,11 @@ def train_lstm(
         raise ValueError(
             "Too few usable training or testing sequences."
         )
+
+    # Clear previous Keras state and reset the seed immediately before
+    # creating the model, so each identical Train click starts the same way.
+    tf.keras.backend.clear_session()
+    tf.keras.utils.set_random_seed(RANDOM_SEED)
 
     model = Sequential([
         Input(shape=(lookback, len(feature_cols))),
