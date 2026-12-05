@@ -1,6 +1,16 @@
+import os
+import random
 import re
 import warnings
 from calendar import month_name
+
+# Request deterministic TensorFlow kernels before TensorFlow is imported.
+# This helps make repeated training runs reproducible in the same environment.
+os.environ.setdefault("TF_DETERMINISTIC_OPS", "1")
+os.environ.setdefault("TF_CUDNN_DETERMINISTIC", "1")
+os.environ.setdefault("PYTHONHASHSEED", "42")
+
+RANDOM_SEED = 42
 
 import numpy as np
 import pandas as pd
@@ -298,15 +308,34 @@ def make_sequences(features, target_scaled, lookback, start, end):
 
 
 def train_lstm(data, selected_features, lookback, test_size, epochs, units, dropout, horizon):
+    # Reset every random-number generator before building a new model.
+    # This is important because Streamlit reruns the script after interactions.
+    random.seed(RANDOM_SEED)
+    np.random.seed(RANDOM_SEED)
+
     try:
+        import tensorflow as tf
         from tensorflow.keras.models import Sequential
         from tensorflow.keras.layers import LSTM, Dense, Dropout, Input
         from tensorflow.keras.callbacks import EarlyStopping
         from tensorflow.keras.optimizers import Adam
+
+        # Clear any previous Keras graph/model state, then reseed TensorFlow.
+        tf.keras.backend.clear_session()
+        tf.keras.utils.set_random_seed(RANDOM_SEED)
+
+        # Enable deterministic TensorFlow operations where supported.
+        try:
+            tf.config.experimental.enable_op_determinism()
+        except Exception:
+            # Older TensorFlow builds may not expose this API.
+            pass
+
     except Exception as exc:
         raise RuntimeError(
-            "TensorFlow could not be loaded. Add a compatible tensorflow version to requirements.txt "
-            "and check the deployment environment."
+            "TensorFlow could not be loaded. Original error: "
+            f"{type(exc).__name__}: {exc}. Check the TensorFlow version in requirements.txt "
+            "and the Python version used by the deployment environment."
         ) from exc
 
     target_col = "Consumption_kWh"
