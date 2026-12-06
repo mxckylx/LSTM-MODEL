@@ -82,7 +82,7 @@ def read_files(files):
             frame["_Source_File"] = filename
             month_date_cols = [c for c in frame.columns if "month" in str(c).lower() or "date" in str(c).lower()]
             month_values_include_year = any(
-                frame[c].astype(str).str.contains(r"(?<!\\d)(?:19|20|21)\\d{2}(?!\\d)", regex=True).any()
+                frame[c].astype(str).str.contains(r"(?<!\d)(?:19|20|21)\d{2}(?!\d)", regex=True).any()
                 for c in month_date_cols
             )
             if (filename_year is not None
@@ -108,7 +108,7 @@ def read_files(files):
                     ]
                     month_values_include_year = any(
                         frame[c].astype(str).str.contains(
-                            r"(?<!\\d)(?:19|20|21)\\d{2}(?!\\d)", regex=True
+                            r"(?<!\d)(?:19|20|21)\d{2}(?!\d)", regex=True
                         ).any()
                         for c in month_date_cols
                     )
