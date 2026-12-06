@@ -46,7 +46,7 @@ div[data-testid="stMetric"] {background:white;padding:13px;border:1px solid #e5e
 </style>
 """, unsafe_allow_html=True)
 
-APP_VERSION = "2.4"
+APP_VERSION = "2.5"
 MONTH_LOOKUP = {m.lower(): i for i, m in enumerate(month_name) if m}
 MONTH_LOOKUP.update({m[:3].lower(): i for i, m in enumerate(month_name) if m})
 
@@ -338,7 +338,53 @@ def make_sequences(features, target_scaled, lookback, start, end):
     return np.asarray(X), np.asarray(y), np.asarray(positions)
 
 
-def train_lstm(data, selected_features, lookback, test_size, epochs, units, dropout, horizon):
+def validate_future_predictors(future_df, future_months, selected_features):
+    """Align future operational inputs to forecast months; never invent missing values."""
+    if not selected_features:
+        return pd.DataFrame({"Month": pd.to_datetime(future_months)})
+    if future_df is None:
+        raise ValueError(
+            "Upload Future Operational Variables for every selected predictor. "
+            "The model will not silently reuse the last historical values."
+        )
+    future = clean_columns(future_df).copy()
+    if "Month" not in future.columns:
+        raise ValueError("Future Operational Variables must contain a Month/date column.")
+    future["Month"] = pd.to_datetime(future["Month"], errors="coerce").dt.to_period("M").dt.to_timestamp()
+    if future["Month"].isna().any():
+        raise ValueError("Some future operational Month/date values could not be read.")
+    if future["Month"].duplicated().any():
+        raise ValueError("Future Operational Variables contains duplicate months.")
+    missing_cols = [c for c in selected_features if c not in future.columns]
+    if missing_cols:
+        raise ValueError("Future Operational Variables is missing selected columns: " + ", ".join(missing_cols))
+    future = future[["Month"] + list(selected_features)].copy()
+    for col in selected_features:
+        future[col] = numeric_clean(future[col])
+    wanted = pd.DataFrame({"Month": pd.to_datetime(future_months)})
+    aligned = wanted.merge(future, on="Month", how="left", validate="one_to_one")
+    missing = aligned[selected_features].isna().any(axis=1)
+    if missing.any():
+        months = aligned.loc[missing, "Month"].dt.strftime("%b %Y").tolist()
+        raise ValueError("Missing future operational values for selected predictors in: " + ", ".join(months))
+    return aligned
+
+
+def append_future_step(model, sequence_history, future_values, x_scaler, y_scaler, lookback, feature_cols):
+    """Predict next kWh using the supplied month-specific operational variables."""
+    seq = sequence_history[-lookback:].reshape(1, lookback, len(feature_cols))
+    next_scaled = float(model.predict(seq, verbose=0)[0, 0])
+    next_kwh = float(y_scaler.inverse_transform([[next_scaled]])[0, 0])
+    # The next month becomes part of the rolling sequence. Its predictor values
+    # come from the future operational file, not from the last historical row.
+    row = np.zeros(len(feature_cols), dtype=float)
+    row[0] = next_scaled
+    if len(feature_cols) > 1:
+        row[1:] = x_scaler.transform([[next_kwh] + list(future_values)])[0][1:]
+    return np.vstack([sequence_history, row]), next_kwh
+
+
+def train_lstm(data, selected_features, lookback, test_size, epochs, units, dropout, horizon, future_predictors=None):
     # Reset every random-number generator before building a new model.
     # This is important because Streamlit reruns the script after interactions.
     random.seed(RANDOM_SEED)
@@ -443,22 +489,41 @@ def train_lstm(data, selected_features, lookback, test_size, epochs, units, drop
     test_actual = work[target_col].to_numpy()[test_positions]
     metrics = metric_values(test_actual, test_pred)
 
-    # Future predictor scenario: hold each selected predictor at its latest known value.
-    # This is a baseline assumption, not a claim about actual future operations.
+    # Permutation-based individual feature effect on held-out test error.
+    # A larger increase in MAE after shuffling a feature means the model relied
+    # more on that feature in this test window (not proof of causation).
+    feature_effect_rows = []
+    baseline_mae = float(mean_absolute_error(test_actual, test_pred))
+    for feature_index, feature_name in enumerate(feature_cols[1:], start=1):
+        X_permuted = X_test.copy()
+        shuffled_values = X_permuted[:, :, feature_index].copy()
+        rng = np.random.default_rng(RANDOM_SEED + feature_index)
+        rng.shuffle(shuffled_values, axis=0)
+        X_permuted[:, :, feature_index] = shuffled_values
+        permuted_scaled = model.predict(X_permuted, verbose=0)
+        permuted_pred = y_scaler.inverse_transform(permuted_scaled).ravel()
+        permuted_mae = float(mean_absolute_error(test_actual, permuted_pred))
+        feature_effect_rows.append({
+            "Variable": feature_name,
+            "MAE_after_shuffling_kWh": permuted_mae,
+            "MAE_increase_kWh": permuted_mae - baseline_mae,
+        })
+    feature_effects = pd.DataFrame(feature_effect_rows)
+    if not feature_effects.empty:
+        feature_effects = feature_effects.sort_values("MAE_increase_kWh", ascending=False).reset_index(drop=True)
+
     sequence_history = x_scaled.copy()
     future_predictions = []
     last_date = pd.Timestamp(work["Month"].iloc[-1])
     future_months = pd.date_range(last_date + pd.offsets.MonthBegin(1), periods=int(horizon), freq="MS")
+    aligned_future = validate_future_predictors(future_predictors, future_months, selected_features)
 
-    for _ in range(int(horizon)):
-        seq = sequence_history[-lookback:].reshape(1, lookback, len(feature_cols))
-        next_scaled = float(model.predict(seq, verbose=0)[0, 0])
-        next_kwh = float(y_scaler.inverse_transform([[next_scaled]])[0, 0])
-
-        next_row = sequence_history[-1].copy()
-        next_row[0] = next_scaled
-        # Keep predictor columns at the latest observed values.
-        sequence_history = np.vstack([sequence_history, next_row])
+    for _, future_row in aligned_future.iterrows():
+        future_values = [float(future_row[col]) for col in selected_features]
+        sequence_history, next_kwh = append_future_step(
+            model, sequence_history, future_values, x_scaler, y_scaler,
+            lookback, feature_cols
+        )
         future_predictions.append(next_kwh)
 
     evaluation = pd.DataFrame({
@@ -468,11 +533,11 @@ def train_lstm(data, selected_features, lookback, test_size, epochs, units, drop
         "Absolute_Error_kWh": np.abs(test_actual - test_pred),
     })
     forecast = pd.DataFrame({"Month": future_months, "Forecast_kWh": future_predictions})
-    return model, metrics, evaluation, forecast, history
+    return model, metrics, evaluation, forecast, history, feature_effects
 
 
 
-def train_lstm_for_actual_comparison(data, selected_features, lookback, epochs, units, dropout, actual_periods):
+def train_lstm_for_actual_comparison(data, selected_features, lookback, epochs, units, dropout, actual_periods, future_predictors=None):
     """Train on ALL main/training records, then forecast the uploaded comparison months."""
     random.seed(RANDOM_SEED)
     np.random.seed(RANDOM_SEED)
@@ -543,15 +608,16 @@ def train_lstm_for_actual_comparison(data, selected_features, lookback, epochs, 
             f"({(last_training_period + 1).strftime('%B %Y')})."
         )
 
+    future_months = periods.to_timestamp()
+    aligned_future = validate_future_predictors(future_predictors, future_months, selected_features)
     sequence_history = x_scaled.copy()
     predicted = []
-    for _ in range(len(periods)):
-        seq = sequence_history[-lookback:].reshape(1, lookback, len(feature_cols))
-        next_scaled = float(model.predict(seq, verbose=0)[0, 0])
-        next_kwh = float(y_scaler.inverse_transform([[next_scaled]])[0, 0])
-        next_row = sequence_history[-1].copy()
-        next_row[0] = next_scaled
-        sequence_history = np.vstack([sequence_history, next_row])
+    for _, future_row in aligned_future.iterrows():
+        future_values = [float(future_row[col]) for col in selected_features]
+        sequence_history, next_kwh = append_future_step(
+            model, sequence_history, future_values, x_scaler, y_scaler,
+            lookback, feature_cols
+        )
         predicted.append(next_kwh)
     return pd.DataFrame({"Month": periods.to_timestamp(), "Predicted_kWh": predicted})
 
@@ -973,10 +1039,54 @@ elif page == "Forecast & Evaluation":
             st.caption("Included: " + ", ".join(map(str, selected_features)))
         else:
             st.info("No additional predictors selected. The model will use historical kWh only.")
+        if selected_features:
+            st.info(
+                "Each selected predictor is a separate input feature in the LSTM. Its contribution is learned "
+                "from historical patterns; the model does not force a positive or negative relationship. "
+                "A separate sensitivity analysis can quantify how predictions change when one input changes."
+            )
     else:
         st.info("No numeric predictors found. The model will use historical kWh only.")
 
-    st.markdown("### 2. LSTM settings")
+    st.markdown("### 2. Future operational variables")
+    st.caption(
+        "Upload month-by-month future values for the predictors selected above. "
+        "Each month's values are passed into the LSTM during forecasting; missing values are not filled automatically."
+    )
+    future_file = st.file_uploader(
+        "Upload future operational data (CSV/Excel)", type=["csv", "xlsx", "xls"],
+        accept_multiple_files=False, key="future_operational_upload"
+    )
+    future_predictors = None
+    if future_file is not None:
+        try:
+            future_raw = clean_columns(read_files(future_file))
+            future_cols = list(future_raw.columns)
+            future_month_candidates = [c for c in future_cols if "month" in c.lower() or "date" in c.lower()]
+            if not future_month_candidates:
+                raise ValueError("The future operational file needs a Month/date column.")
+            fm1, fm2 = st.columns(2)
+            with fm1:
+                future_month_col = st.selectbox("Future Month/date column", future_cols,
+                    index=future_cols.index(future_month_candidates[0]), key="future_month_column")
+            future_year_candidates = find_year_columns(future_cols)
+            with fm2:
+                future_year_col = st.selectbox("Future Year column (if separate)", future_year_candidates,
+                    key="future_year_column") if future_year_candidates else None
+            future_periods = parse_months(future_raw, future_month_col, future_year_col)
+            future_predictors = pd.DataFrame({"Month": future_periods.to_timestamp()})
+            for feature in selected_features:
+                if feature not in future_raw.columns:
+                    st.warning(f"Future file does not contain selected variable: {feature}")
+                else:
+                    future_predictors[feature] = numeric_clean(future_raw[feature]).to_numpy()
+            st.dataframe(future_predictors, use_container_width=True)
+            st.success("Future operational data loaded. The selected columns will be used as month-specific LSTM inputs.")
+        except Exception as exc:
+            st.error(f"Could not prepare future operational data: {exc}")
+            future_predictors = None
+
+    st.markdown("### 3. LSTM settings")
     a, b, c = st.columns(3)
     with a:
         lookback = st.number_input("Lookback (months)", min_value=2, max_value=24, value=12, step=1)
@@ -998,9 +1108,9 @@ elif page == "Forecast & Evaluation":
     st.markdown("### 3. Evaluation and future-data assumptions")
     st.info(
         "Historical evaluation is a chronological one-step-ahead test. Each test month is predicted "
-        "using the preceding observed months, including earlier actual test months. For the future "
-        "forecast, selected operational predictors are held at their latest observed values. This is "
-        "a baseline scenario only; the app does not independently forecast future operational variables."
+        "using the preceding observed months, including earlier actual test months. For future "
+        "forecasting, each selected operational predictor must be supplied for each forecast month. "
+        "Those month-specific values are fed into the LSTM; missing values are rejected rather than guessed."
     )
 
     if st.button("Train LSTM and Generate Forecast", type="primary", use_container_width=True):
@@ -1008,9 +1118,9 @@ elif page == "Forecast & Evaluation":
             if len(data) <= int(lookback) + int(test_size) + 5:
                 raise ValueError("There are too few records for the selected lookback and test size. Reduce one or upload more months.")
             with st.spinner("Training LSTM model..."):
-                model, metrics, evaluation, forecast, history = train_lstm(
+                model, metrics, evaluation, forecast, history, feature_effects = train_lstm(
                     data, selected_features, int(lookback), int(test_size),
-                    int(epochs), int(units), float(dropout), int(horizon)
+                    int(epochs), int(units), float(dropout), int(horizon), future_predictors
                 )
             st.session_state.evaluation_result = {
                 "metrics": metrics,
@@ -1018,6 +1128,7 @@ elif page == "Forecast & Evaluation":
                 "features": selected_features,
                 "lookback": int(lookback),
                 "test_size": int(test_size),
+                "feature_effects": feature_effects,
             }
             st.session_state.forecast_result = forecast
             comparison_actuals = st.session_state.get("comparison_actuals")
@@ -1027,7 +1138,8 @@ elif page == "Forecast & Evaluation":
                     comparison_predictions = train_lstm_for_actual_comparison(
                         data, selected_features, int(lookback), int(epochs),
                         int(units), float(dropout),
-                        pd.PeriodIndex(pd.to_datetime(comparison_actuals["Month"]), freq="M")
+                        pd.PeriodIndex(pd.to_datetime(comparison_actuals["Month"]), freq="M"),
+                        future_predictors
                     )
                 comparison = comparison_actuals.merge(comparison_predictions, on="Month", how="inner", validate="one_to_one")
                 if len(comparison) != len(comparison_actuals):
@@ -1076,6 +1188,16 @@ elif page == "Forecast & Evaluation":
         display_eval = evaluation.copy()
         display_eval["Month"] = pd.to_datetime(display_eval["Month"]).dt.strftime("%B %Y")
         st.dataframe(display_eval, use_container_width=True)
+
+        if not result["feature_effects"].empty:
+            st.markdown("### Individual predictor effect (permutation analysis)")
+            st.caption(
+                "The app shuffles one predictor at a time in the historical test sequences and measures "
+                "how much MAE changes. A larger positive increase suggests the model relied more on that "
+                "variable in this test period. This is model sensitivity, not proof of causation; a zero or "
+                "negative change means the test data did not show a clear useful contribution."
+            )
+            st.dataframe(result["feature_effects"], hide_index=True, use_container_width=True)
 
         fig = go.Figure()
         fig.add_trace(go.Scatter(x=evaluation["Month"], y=evaluation["Actual_kWh"],
@@ -1191,9 +1313,9 @@ elif page == "How to Use":
     5. Select only predictors with enough reliable historical observations.
 
     ### Forecasting assumptions
-    The historical test uses rolling one-step-ahead predictions. For future forecasting, selected predictors
-    are held at their latest observed values. Therefore, future operational changes are not represented unless
-    future predictor scenarios are added to the application.
+    The historical test uses rolling one-step-ahead predictions. For future forecasting, upload a separate
+    future operational-variable file with one row per forecast month and columns matching the selected predictors.
+    Each month's supplied predictor values are used as LSTM inputs. Missing future predictor values are not guessed.
     """)
 
 
