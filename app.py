@@ -80,7 +80,14 @@ def read_files(files):
         if lower_name.endswith(".csv"):
             frame = pd.read_csv(uploaded)
             frame["_Source_File"] = filename
-            if filename_year is not None and not any("year" in str(c).lower() for c in frame.columns):
+            month_date_cols = [c for c in frame.columns if "month" in str(c).lower() or "date" in str(c).lower()]
+            month_values_include_year = any(
+                frame[c].astype(str).str.contains(r"(?<!\\d)(?:19|20|21)\\d{2}(?!\\d)", regex=True).any()
+                for c in month_date_cols
+            )
+            if (filename_year is not None
+                    and not any("year" in str(c).lower() for c in frame.columns)
+                    and not month_values_include_year):
                 frame["Year"] = filename_year
             frames.append(frame)
         elif lower_name.endswith((".xlsx", ".xls")):
@@ -95,8 +102,20 @@ def read_files(files):
                 sheet_year = int(sheet_year_match.group(1)) if sheet_year_match else None
 
                 if not has_year:
+                    month_date_cols = [
+                        c for c in frame.columns
+                        if "month" in str(c).lower() or "date" in str(c).lower()
+                    ]
+                    month_values_include_year = any(
+                        frame[c].astype(str).str.contains(
+                            r"(?<!\\d)(?:19|20|21)\\d{2}(?!\\d)", regex=True
+                        ).any()
+                        for c in month_date_cols
+                    )
                     inferred_year = sheet_year if sheet_year is not None else filename_year
-                    if inferred_year is not None:
+                    # Do not add a filename/sheet year when Month already contains
+                    # a full year (e.g. "January 2024"); doing so creates duplicates.
+                    if inferred_year is not None and not month_values_include_year:
                         frame["Year"] = inferred_year
 
                 frame["_Source_File"] = filename
