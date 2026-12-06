@@ -471,6 +471,90 @@ def train_lstm(data, selected_features, lookback, test_size, epochs, units, drop
     return model, metrics, evaluation, forecast, history
 
 
+
+def train_lstm_for_actual_comparison(data, selected_features, lookback, epochs, units, dropout, actual_periods):
+    """Train on ALL main/training records, then forecast the uploaded comparison months."""
+    random.seed(RANDOM_SEED)
+    np.random.seed(RANDOM_SEED)
+    try:
+        import tensorflow as tf
+        from tensorflow.keras.models import Sequential
+        from tensorflow.keras.layers import LSTM, Dense, Dropout, Input
+        from tensorflow.keras.callbacks import EarlyStopping
+        from tensorflow.keras.optimizers import Adam
+        tf.keras.backend.clear_session()
+        tf.keras.utils.set_random_seed(RANDOM_SEED)
+        try:
+            tf.config.experimental.enable_op_determinism()
+        except Exception:
+            pass
+    except Exception as exc:
+        raise RuntimeError(
+            "TensorFlow could not be loaded. Original error: "
+            f"{type(exc).__name__}: {exc}. Check requirements.txt and the deployment Python version."
+        ) from exc
+
+    target_col = "Consumption_kWh"
+    feature_cols = [target_col] + list(selected_features)
+    work = data[["Month"] + feature_cols].copy().sort_values("Month").reset_index(drop=True)
+    for col in feature_cols:
+        work[col] = numeric_clean(work[col])
+    if work[target_col].isna().any():
+        raise ValueError("The training kWh target contains missing values.")
+    if len(work) <= lookback + 5:
+        raise ValueError("Not enough training records for the selected lookback. Provide more historical months or reduce lookback.")
+
+    for col in selected_features:
+        work[col] = work[col].ffill()
+        med = work[col].median()
+        if pd.isna(med):
+            raise ValueError(f"Selected predictor '{col}' has no usable numeric training values.")
+        work[col] = work[col].fillna(float(med))
+
+    raw_x = work[feature_cols].to_numpy(dtype=float)
+    raw_y = work[[target_col]].to_numpy(dtype=float)
+    x_scaler, y_scaler = MinMaxScaler(), MinMaxScaler()
+    x_scaled = x_scaler.fit_transform(raw_x)
+    y_scaled = y_scaler.fit_transform(raw_y)
+    X_train, y_train, _ = make_sequences(x_scaled, y_scaled, lookback, lookback, len(work))
+    if len(X_train) < 5:
+        raise ValueError("Too few training sequences. Reduce lookback or provide more training months.")
+
+    model = Sequential([
+        Input(shape=(lookback, len(feature_cols))),
+        LSTM(units, return_sequences=True), Dropout(dropout),
+        LSTM(max(8, units // 2)), Dropout(dropout), Dense(1),
+    ])
+    model.compile(optimizer=Adam(learning_rate=0.001), loss="mse")
+    fit_args = {
+        "epochs": int(epochs), "batch_size": min(8, len(X_train)),
+        "verbose": 0, "shuffle": False,
+    }
+    if len(X_train) >= 12:
+        fit_args["callbacks"] = [EarlyStopping(monitor="loss", patience=12, restore_best_weights=True)]
+    model.fit(X_train, y_train, **fit_args)
+
+    periods = pd.PeriodIndex(actual_periods, freq="M")
+    last_training_period = pd.Period(pd.Timestamp(work["Month"].iloc[-1]), freq="M")
+    expected = pd.period_range(last_training_period + 1, periods=len(periods), freq="M")
+    if not periods.equals(expected):
+        raise ValueError(
+            "Comparison actuals must be consecutive months beginning immediately after the last training month "
+            f"({(last_training_period + 1).strftime('%B %Y')})."
+        )
+
+    sequence_history = x_scaled.copy()
+    predicted = []
+    for _ in range(len(periods)):
+        seq = sequence_history[-lookback:].reshape(1, lookback, len(feature_cols))
+        next_scaled = float(model.predict(seq, verbose=0)[0, 0])
+        next_kwh = float(y_scaler.inverse_transform([[next_scaled]])[0, 0])
+        next_row = sequence_history[-1].copy()
+        next_row[0] = next_scaled
+        sequence_history = np.vstack([sequence_history, next_row])
+        predicted.append(next_kwh)
+    return pd.DataFrame({"Month": periods.to_timestamp(), "Predicted_kWh": predicted})
+
 def set_extra_column_selection(columns, selected):
     """Callback used by the Select all / Clear all buttons."""
     for column in columns:
@@ -498,6 +582,10 @@ if "evaluation_result" not in st.session_state:
     st.session_state.evaluation_result = None
 if "forecast_result" not in st.session_state:
     st.session_state.forecast_result = None
+if "comparison_actuals" not in st.session_state:
+    st.session_state.comparison_actuals = None
+if "comparison_result" not in st.session_state:
+    st.session_state.comparison_result = None
 
 
 # ----------------------------- HOME -----------------------------
@@ -507,7 +595,8 @@ if page == "Home":
 
     st.write(
         "Upload one combined spreadsheet containing monthly kWh and operational variables, "
-        "or upload a separate file for additional variables. The app uses kWh as its forecasting target."
+        "or upload a separate file for additional variables. You may also upload a separate actual-kWh file "
+        "to compare model predictions with real consumption. The comparison period is user-defined, not fixed to a particular year."
     )
 
     left, right = st.columns(2)
@@ -529,6 +618,63 @@ if page == "Home":
             key="extra_upload",
             help="Optional. You may upload multiple yearly files. Include Month and Year, or use year-named files/sheets.",
         )
+
+    st.markdown("### 3. Actual data for prediction comparison (optional)")
+    st.caption(
+        "Upload a separate file containing actual monthly kWh values for the period you want to compare "
+        "against the model's predictions. This is not restricted to 2026; any later period can be used. "
+        "These records are kept separate from model training."
+    )
+    comparison_file = st.file_uploader(
+        "Upload actual comparison data (CSV/Excel)",
+        type=["csv", "xlsx", "xls"],
+        accept_multiple_files=False,
+        key="comparison_actual_upload",
+    )
+    if comparison_file is not None:
+        try:
+            comparison_raw = clean_columns(read_files(comparison_file))
+            comparison_cols = list(comparison_raw.columns)
+            date_candidates = [c for c in comparison_cols if "month" in c.lower() or "date" in c.lower()]
+            kwh_candidates = [c for c in comparison_cols if "kwh" in c.lower() or "consumption" in c.lower()]
+            st.markdown("#### Select columns in the actual comparison file")
+            cc1, cc2, cc3 = st.columns(3)
+            with cc1:
+                comp_month_col = st.selectbox(
+                    "Actual Month/date column", comparison_cols,
+                    index=comparison_cols.index(date_candidates[0]) if date_candidates else 0,
+                    key="comparison_month_column",
+                )
+            comp_year_candidates = find_year_columns(comparison_cols)
+            with cc2:
+                if comp_year_candidates:
+                    comp_year_col = st.selectbox("Actual Year column (if separate)", comp_year_candidates,
+                                                 key="comparison_year_column")
+                else:
+                    comp_year_col = None
+                    st.caption("Year will be read from the date/month values.")
+            with cc3:
+                comp_target_default = kwh_candidates[0] if kwh_candidates else comparison_cols[-1]
+                comp_target_col = st.selectbox("Actual consumption (kWh)", comparison_cols,
+                                               index=comparison_cols.index(comp_target_default),
+                                               key="comparison_target_column")
+            comp_periods = parse_months(comparison_raw, comp_month_col, comp_year_col)
+            comp_values = numeric_clean(comparison_raw[comp_target_col])
+            if comp_values.isna().any() or (comp_values < 0).any():
+                raise ValueError("Actual kWh values must be numeric, nonblank, and nonnegative.")
+            comparison_actuals = pd.DataFrame({"Month": comp_periods.to_timestamp(),
+                                               "Actual_kWh": comp_values.to_numpy()})
+            if comparison_actuals["Month"].duplicated().any():
+                raise ValueError("The actual comparison file contains duplicate months.")
+            comparison_actuals = comparison_actuals.sort_values("Month").reset_index(drop=True)
+            st.session_state.comparison_actuals = comparison_actuals
+            st.success(f"Actual comparison data loaded: {len(comparison_actuals)} monthly records.")
+            st.dataframe(comparison_actuals, use_container_width=True)
+        except Exception as exc:
+            st.session_state.comparison_actuals = None
+            st.error(f"Could not prepare actual comparison data: {exc}")
+    else:
+        st.session_state.comparison_actuals = None
 
     if main_files:
         try:
@@ -751,6 +897,7 @@ if page == "Home":
                 st.session_state.prepared_df = prepared
                 st.session_state.evaluation_result = None
                 st.session_state.forecast_result = None
+                st.session_state.comparison_result = None
                 st.success("Dataset successfully prepared.")
             except Exception as exc:
                 st.session_state.prepared_df = None
@@ -873,6 +1020,23 @@ elif page == "Forecast & Evaluation":
                 "test_size": int(test_size),
             }
             st.session_state.forecast_result = forecast
+            comparison_actuals = st.session_state.get("comparison_actuals")
+            st.session_state.comparison_result = None
+            if comparison_actuals is not None and not comparison_actuals.empty:
+                with st.spinner("Training on all main-dataset records and comparing with uploaded actuals..."):
+                    comparison_predictions = train_lstm_for_actual_comparison(
+                        data, selected_features, int(lookback), int(epochs),
+                        int(units), float(dropout),
+                        pd.PeriodIndex(pd.to_datetime(comparison_actuals["Month"]), freq="M")
+                    )
+                comparison = comparison_actuals.merge(comparison_predictions, on="Month", how="inner", validate="one_to_one")
+                if len(comparison) != len(comparison_actuals):
+                    raise ValueError("Some uploaded actual months could not be matched with model predictions.")
+                comparison["Absolute_Error_kWh"] = np.abs(comparison["Actual_kWh"] - comparison["Predicted_kWh"])
+                st.session_state.comparison_result = {
+                    "data": comparison,
+                    "metrics": metric_values(comparison["Actual_kWh"], comparison["Predicted_kWh"]),
+                }
             st.success("LSTM training and forecasting completed.")
         except Exception as exc:
             st.error(f"Unable to complete forecasting: {exc}")
@@ -962,6 +1126,41 @@ elif page == "Forecast & Evaluation":
             "lstm_evaluation_metrics.csv",
             "text/csv",
         )
+
+        comparison_result = st.session_state.get("comparison_result")
+        if comparison_result is not None:
+            st.markdown("---")
+            st.markdown("### Prediction vs. uploaded actual consumption")
+            st.caption(
+                "For this comparison, the model was trained using ALL records in the Main Dataset. "
+                "The separately uploaded actual data was not used for training. The comparison period "
+                "can be any consecutive period after the last training month; it is not fixed to 2026."
+            )
+            cm = comparison_result["metrics"]
+            mcols = st.columns(4)
+            mcols[0].metric("MAE", f"{cm['MAE']:,.2f} kWh")
+            mcols[1].metric("NMAE", "N/A" if np.isnan(cm["NMAE"]) else f"{cm['NMAE']:.2f}%")
+            mcols[2].metric("NRMSE", "N/A" if np.isnan(cm["NRMSE"]) else f"{cm['NRMSE']:.2f}%")
+            mcols[3].metric("MAPE", "N/A" if np.isnan(cm["MAPE"]) else f"{cm['MAPE']:.2f}%")
+            comparison = comparison_result["data"].copy()
+            shown = comparison.copy()
+            shown["Month"] = pd.to_datetime(shown["Month"]).dt.strftime("%B %Y")
+            st.dataframe(shown, use_container_width=True)
+            comparison_fig = go.Figure()
+            comparison_fig.add_trace(go.Scatter(x=comparison["Month"], y=comparison["Actual_kWh"],
+                                                mode="lines+markers", name="Actual kWh"))
+            comparison_fig.add_trace(go.Scatter(x=comparison["Month"], y=comparison["Predicted_kWh"],
+                                                mode="lines+markers", name="Predicted kWh"))
+            comparison_fig.update_layout(title="Predicted vs. Actual — Uploaded Comparison Period",
+                                         xaxis_title="Month", yaxis_title="Consumption (kWh)",
+                                         template="plotly_white", height=410,
+                                         legend=dict(orientation="h", y=1.12))
+            st.plotly_chart(comparison_fig, use_container_width=True)
+            st.download_button(
+                "Download actual vs. predicted comparison (CSV)",
+                comparison.to_csv(index=False).encode("utf-8"),
+                "lstm_actual_vs_predicted_comparison.csv", "text/csv",
+            )
 
 
 # ----------------------------- USER GUIDE -----------------------------
