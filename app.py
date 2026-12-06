@@ -254,6 +254,9 @@ def prepare_dataset(main_df, month_col, target_col, year_col=None,
             raise ValueError(f"Selected additional columns were not found: {missing_selected}")
 
         # Keep only the variables explicitly checked by the user.
+        # Month/Year are used only to build the join key; do not merge the raw
+        # key columns because that would create Month_x/Month_y and remove
+        # the canonical Month column from the prepared dataset.
         key_columns = []
         if extra_month_col:
             key_columns.append(extra_month_col)
@@ -268,7 +271,16 @@ def prepare_dataset(main_df, month_col, target_col, year_col=None,
             extra.insert(0, "_MonthKey", extra_periods.astype(str))
             data["_MonthKey"] = periods.astype(str)
             if extra["_MonthKey"].duplicated().any():
-                raise ValueError("Additional Variables contains duplicate months.")
+                duplicate_months = extra.loc[
+                    extra["_MonthKey"].duplicated(keep=False), "_MonthKey"
+                ].drop_duplicates().tolist()
+                raise ValueError(
+                    "Additional Variables contains duplicate months: "
+                    + ", ".join(duplicate_months[:8])
+                )
+            # Drop raw Month/Year columns before joining. Keep only the key and
+            # selected predictor columns so the main Month column stays intact.
+            extra = extra.drop(columns=key_columns, errors="ignore")
             data = data.merge(extra, on="_MonthKey", how="left", validate="one_to_one")
             data.drop(columns="_MonthKey", inplace=True)
         else:
