@@ -46,7 +46,7 @@ div[data-testid="stMetric"] {background:white;padding:13px;border:1px solid #e5e
 </style>
 """, unsafe_allow_html=True)
 
-APP_VERSION = "3.1"
+APP_VERSION = "2.8"
 MONTH_LOOKUP = {m.lower(): i for i, m in enumerate(month_name) if m}
 MONTH_LOOKUP.update({m[:3].lower(): i for i, m in enumerate(month_name) if m})
 
@@ -329,6 +329,26 @@ def metric_values(actual, predicted):
     return {"MAE": mae, "NMAE": nmae, "NRMSE": nrmse, "MAPE": mape, "RMSE": rmse}
 
 
+def classify_normalized_error(value):
+    """Classify NMAE/NRMSE using the study's agreed benchmark bands."""
+    if value is None or not np.isfinite(value):
+        return "Not available"
+    if value <= 10:
+        return "Excellent"
+    if value <= 20:
+        return "Good"
+    if value <= 30:
+        return "Acceptable"
+    return "Poor"
+
+
+def classify_mape(value):
+    """The study's MAPE accuracy criterion is strictly below 10%."""
+    if value is None or not np.isfinite(value):
+        return "Not available"
+    return "Meets criterion" if value < 10 else "Does not meet criterion"
+
+
 def make_sequences(features, target_scaled, lookback, start, end):
     X, y, positions = [], [], []
     for pos in range(max(lookback, start), end):
@@ -338,266 +358,202 @@ def make_sequences(features, target_scaled, lookback, start, end):
     return np.asarray(X), np.asarray(y), np.asarray(positions)
 
 
+def project_future_predictors(history_df, future_months, selected_features):
+    """Project future predictors automatically using same-month-last-year values.
 
-def forecast_operational_variables(data, selected_features, future_months):
-    """Project each selected predictor from its own historical monthly pattern.
-
-    Uses seasonal-naive values from 12 months earlier when available. If the
-    dataset is shorter than 12 months, uses the historical median for that
-    variable and labels that fallback in the output.
+    If a matching month from the previous year is unavailable, use the
+    historical median for that predictor. These are estimates, not actuals.
     """
-    future_months = pd.DatetimeIndex(pd.to_datetime(future_months))
-    result = pd.DataFrame({"Month": future_months})
+    projected = pd.DataFrame({"Month": pd.to_datetime(future_months)})
     methods = {}
     for col in selected_features:
-        values = numeric_clean(data[col]).astype(float)
-        valid = values.dropna()
-        if valid.empty:
+        values = pd.to_numeric(history_df[col], errors="coerce").dropna()
+        if values.empty:
             raise ValueError(f"Selected predictor '{col}' has no usable historical values.")
-        projected = []
-        method = "Same month, previous year (seasonal naive)"
-        for month in future_months:
-            prior_month = month - pd.DateOffset(years=1)
-            match = data.loc[
-                pd.to_datetime(data["Month"]).dt.to_period("M") == prior_month.to_period("M"), col
-            ]
-            match = numeric_clean(match).dropna()
-            if not match.empty:
-                value = float(match.iloc[-1])
-            else:
-                value = float(valid.median())
-                method = "Historical median (fallback; fewer than 12 months available)"
-            projected.append(value)
-        result[col] = projected
-        methods[col] = method
-    return result, methods
+        month_lookup = (
+            history_df.assign(Month=pd.to_datetime(history_df["Month"]))
+            .dropna(subset=[col])
+            .set_index(pd.to_datetime(history_df["Month"]).dt.to_period("M"))[col]
+        )
+        projected_values = []
+        used_seasonal = True
+        for month in projected["Month"]:
+            prior_period = month.to_period("M") - 12
+            value = month_lookup.get(prior_period, np.nan)
+            if pd.isna(value):
+                value = float(values.median())
+                used_seasonal = False
+            projected_values.append(float(value))
+        projected[col] = projected_values
+        methods[col] = "Same month in previous year" if used_seasonal else "Previous-year value where available; otherwise historical median"
+    return projected, methods
 
 
-def build_lstm_model(lookback, n_features, units, dropout):
-    """LSTM for past history plus same-month operational inputs."""
-    import tensorflow as tf
-    from tensorflow.keras.layers import Input, LSTM, Dense, Dropout, Concatenate
-    from tensorflow.keras.models import Model
-    from tensorflow.keras.optimizers import Adam
-
-    history_input = Input(shape=(lookback, n_features), name="historical_sequence")
-    x = LSTM(units, return_sequences=True)(history_input)
-    x = Dropout(dropout)(x)
-    x = LSTM(max(8, units // 2))(x)
-    x = Dropout(dropout)(x)
-
-    # Keep a current-month input branch even when no predictors are selected.
-    current_input = Input(shape=(max(1, n_features - 1),), name="current_month_predictors")
-    merged = Concatenate()([x, current_input])
-    output = Dense(1, name="predicted_kwh")(merged)
-    model = Model(inputs=[history_input, current_input], outputs=output)
-    model.compile(optimizer=Adam(learning_rate=0.001), loss="mse")
-    return model
+def append_future_step(model, sequence_history, future_values, x_scaler, y_scaler, lookback, feature_cols):
+    """Predict next kWh using the supplied month-specific operational variables."""
+    seq = sequence_history[-lookback:].reshape(1, lookback, len(feature_cols))
+    next_scaled = float(model.predict(seq, verbose=0)[0, 0])
+    next_kwh = float(y_scaler.inverse_transform([[next_scaled]])[0, 0])
+    # The next month becomes part of the rolling sequence. Its predictor values
+    # come from the future operational file, not from the last historical row.
+    row = np.zeros(len(feature_cols), dtype=float)
+    row[0] = next_scaled
+    if len(feature_cols) > 1:
+        row[1:] = x_scaler.transform([[next_kwh] + list(future_values)])[0][1:]
+    return np.vstack([sequence_history, row]), next_kwh
 
 
-def make_dual_sequences(x_scaled, predictor_scaled, y_scaled, lookback, start, end):
-    X_history, X_current, y, positions = [], [], [], []
-    for pos in range(max(lookback, start), end):
-        X_history.append(x_scaled[pos - lookback:pos])
-        if predictor_scaled.shape[1]:
-            X_current.append(predictor_scaled[pos])
-        else:
-            X_current.append(np.zeros(1, dtype=float))
-        y.append(y_scaled[pos, 0])
-        positions.append(pos)
-    return (np.asarray(X_history), np.asarray(X_current),
-            np.asarray(y), np.asarray(positions))
-
-
-def recursive_forecast(model, work, selected_features, lookback, horizon, x_scaler, y_scaler,
-                       predictor_scaler):
-    """Forecast predictors first, then feed each month's predictors directly to its kWh prediction."""
-    last_date = pd.Timestamp(work["Month"].iloc[-1])
-    future_months = pd.date_range(
-        last_date + pd.offsets.MonthBegin(1), periods=int(horizon), freq="MS"
-    )
-    projected_predictors, methods = forecast_operational_variables(
-        work, selected_features, future_months
-    )
-
-    feature_cols = ["Consumption_kWh"] + list(selected_features)
-    history_scaled = x_scaler.transform(work[feature_cols].to_numpy(dtype=float))
-    predictions = []
-
-    for _, future_row in projected_predictors.iterrows():
-        seq = history_scaled[-lookback:].reshape(1, lookback, len(feature_cols))
-        if selected_features:
-            current_raw = np.asarray(
-                [[float(future_row[col]) for col in selected_features]], dtype=float
-            )
-            current_scaled = predictor_scaler.transform(current_raw)
-        else:
-            current_scaled = np.zeros((1, 1), dtype=float)
-
-        pred_scaled = float(model.predict([seq, current_scaled], verbose=0)[0, 0])
-        pred_kwh = float(y_scaler.inverse_transform([[pred_scaled]])[0, 0])
-        predictions.append(pred_kwh)
-
-        new_raw = np.asarray([[pred_kwh] + [
-            float(future_row[col]) for col in selected_features
-        ]], dtype=float)
-        new_scaled = x_scaler.transform(new_raw)
-        history_scaled = np.vstack([history_scaled, new_scaled])
-
-    forecast = pd.DataFrame({"Month": future_months, "Forecast_kWh": predictions})
-    for col in selected_features:
-        forecast[f"Projected_{col}"] = projected_predictors[col].to_numpy()
-    return forecast, projected_predictors, methods
-
-
-def _prepare_model_data(data, selected_features):
-    target_col = "Consumption_kWh"
-    feature_cols = [target_col] + list(selected_features)
-    work = data[["Month"] + feature_cols].copy().sort_values("Month").reset_index(drop=True)
-    for col in feature_cols:
-        work[col] = numeric_clean(work[col])
-    if work[target_col].isna().any():
-        raise ValueError("The kWh target contains missing values. Correct these before training.")
-    if (work[target_col] < 0).any():
-        raise ValueError("Negative kWh values were found.")
-    for col in selected_features:
-        work[col] = work[col].ffill()
-        median_value = work[col].median()
-        if pd.isna(median_value):
-            raise ValueError(f"Selected predictor '{col}' has no usable numeric values.")
-        work[col] = work[col].fillna(float(median_value))
-    return work, feature_cols
-
-
-def train_lstm(data, selected_features, lookback, test_size, epochs, units, dropout, horizon,
-               future_predictors=None):
+def train_lstm(data, selected_features, lookback, test_size, epochs, units, dropout, horizon):
+    # Reset every random-number generator before building a new model.
+    # This is important because Streamlit reruns the script after interactions.
     random.seed(RANDOM_SEED)
     np.random.seed(RANDOM_SEED)
+
     try:
         import tensorflow as tf
+        from tensorflow.keras.models import Sequential
+        from tensorflow.keras.layers import LSTM, Dense, Dropout, Input
         from tensorflow.keras.callbacks import EarlyStopping
+        from tensorflow.keras.optimizers import Adam
+
+        # Clear any previous Keras graph/model state, then reseed TensorFlow.
         tf.keras.backend.clear_session()
         tf.keras.utils.set_random_seed(RANDOM_SEED)
+
+        # Enable deterministic TensorFlow operations where supported.
         try:
             tf.config.experimental.enable_op_determinism()
         except Exception:
+            # Older TensorFlow builds may not expose this API.
             pass
+
     except Exception as exc:
         raise RuntimeError(
-            "TensorFlow could not be loaded. Check the TensorFlow version and deployment Python version. "
-            f"Original error: {type(exc).__name__}: {exc}"
+            "TensorFlow could not be loaded. Original error: "
+            f"{type(exc).__name__}: {exc}. Check the TensorFlow version in requirements.txt "
+            "and the Python version used by the deployment environment."
         ) from exc
 
-    work, feature_cols = _prepare_model_data(data, selected_features)
+    target_col = "Consumption_kWh"
+    feature_cols = [target_col] + selected_features
+    work = data[["Month"] + feature_cols].copy()
+    for col in feature_cols:
+        work[col] = numeric_clean(work[col])
+
     n = len(work)
     split = n - int(test_size)
-    if split <= lookback + 3:
+    if split <= lookback + 5:
         raise ValueError(
-            f"Not enough training history: {n} months, {test_size} test months, "
-            f"and lookback {lookback}. Reduce lookback/test size."
+            f"Not enough training history for these settings. There are {n} months, "
+            f"with {test_size} reserved for testing and a lookback of {lookback}. "
+            "Reduce the lookback/test size or provide more records."
         )
 
+    # Fit imputation values on training data only to avoid using future/test information.
+    train_medians = {}
+    for col in selected_features:
+        work[col] = work[col].ffill()
+        median_value = work.loc[:split - 1, col].median()
+        if pd.isna(median_value):
+            raise ValueError(f"Selected predictor '{col}' has no usable numeric training values.")
+        train_medians[col] = float(median_value)
+        work[col] = work[col].fillna(median_value)
+
+    if work[target_col].isna().any():
+        raise ValueError("The kWh target contains missing values. Correct these before training.")
+
     raw_x = work[feature_cols].to_numpy(dtype=float)
-    raw_y = work[["Consumption_kWh"]].to_numpy(dtype=float)
-    x_scaler, y_scaler = MinMaxScaler(), MinMaxScaler()
+    raw_y = work[[target_col]].to_numpy(dtype=float)
+
+    x_scaler = MinMaxScaler()
+    y_scaler = MinMaxScaler()
     x_scaler.fit(raw_x[:split])
     y_scaler.fit(raw_y[:split])
     x_scaled = x_scaler.transform(raw_x)
     y_scaled = y_scaler.transform(raw_y)
 
-    if selected_features:
-        predictor_scaler = MinMaxScaler()
-        predictor_scaler.fit(work[selected_features].to_numpy(dtype=float)[:split])
-        predictor_scaled = predictor_scaler.transform(work[selected_features].to_numpy(dtype=float))
-    else:
-        predictor_scaler = None
-        predictor_scaled = np.zeros((n, 0), dtype=float)
+    X_train, y_train, _ = make_sequences(x_scaled, y_scaled, lookback, lookback, split)
+    X_test, _, test_positions = make_sequences(x_scaled, y_scaled, lookback, split, n)
+    if len(X_train) < 5 or len(X_test) == 0:
+        raise ValueError("There are too few usable training or test sequences. Adjust the test size/lookback.")
 
-    Xh_train, Xc_train, y_train, _ = make_dual_sequences(
-        x_scaled, predictor_scaled, y_scaled, lookback, lookback, split
-    )
-    Xh_test, Xc_test, _, test_positions = make_dual_sequences(
-        x_scaled, predictor_scaled, y_scaled, lookback, split, n
-    )
-    if len(Xh_train) < 5 or len(Xh_test) == 0:
-        raise ValueError("Too few training/test sequences. Reduce lookback or test months.")
+    model = Sequential([
+        Input(shape=(lookback, len(feature_cols))),
+        LSTM(units, return_sequences=True),
+        Dropout(dropout),
+        LSTM(max(8, units // 2)),
+        Dropout(dropout),
+        Dense(1),
+    ])
+    model.compile(optimizer=Adam(learning_rate=0.001), loss="mse")
 
-    model = build_lstm_model(lookback, len(feature_cols), units, dropout)
     callbacks = [EarlyStopping(monitor="val_loss", patience=12, restore_best_weights=True)]
-    fit_args = dict(
-        epochs=int(epochs), batch_size=min(8, len(Xh_train)),
-        verbose=0, shuffle=False
-    )
-    if len(Xh_train) >= 12:
+    fit_args = {
+        "epochs": int(epochs),
+        "batch_size": min(8, len(X_train)),
+        "verbose": 0,
+        "shuffle": False,
+        "callbacks": callbacks,
+    }
+    if len(X_train) >= 12:
         fit_args["validation_split"] = 0.15
-        fit_args["callbacks"] = callbacks
-    model.fit([Xh_train, Xc_train], y_train, **fit_args)
+    else:
+        fit_args.pop("callbacks")
+        fit_args["validation_split"] = 0.0
 
-    test_scaled_pred = model.predict([Xh_test, Xc_test], verbose=0)
+    history = model.fit(X_train, y_train, **fit_args)
+
+    test_scaled_pred = model.predict(X_test, verbose=0)
     test_pred = y_scaler.inverse_transform(test_scaled_pred).ravel()
-    test_actual = work["Consumption_kWh"].to_numpy()[test_positions]
+    test_actual = work[target_col].to_numpy()[test_positions]
     metrics = metric_values(test_actual, test_pred)
 
-    effect_rows = []
+    # Permutation-based individual feature effect on held-out test error.
+    # A larger increase in MAE after shuffling a feature means the model relied
+    # more on that feature in this test window (not proof of causation).
+    feature_effect_rows = []
     baseline_mae = float(mean_absolute_error(test_actual, test_pred))
-    for j, feature in enumerate(selected_features):
-        permuted_current = Xc_test.copy()
-        shuffled = permuted_current[:, j].copy()
-        np.random.default_rng(RANDOM_SEED + j).shuffle(shuffled)
-        permuted_current[:, j] = shuffled
-        perm_pred = y_scaler.inverse_transform(
-            model.predict([Xh_test, permuted_current], verbose=0)
-        ).ravel()
-        perm_mae = float(mean_absolute_error(test_actual, perm_pred))
-        effect_rows.append({
-            "Variable": feature,
-            "MAE_after_shuffling_kWh": perm_mae,
-            "MAE_increase_kWh": perm_mae - baseline_mae,
+    for feature_index, feature_name in enumerate(feature_cols[1:], start=1):
+        X_permuted = X_test.copy()
+        shuffled_values = X_permuted[:, :, feature_index].copy()
+        rng = np.random.default_rng(RANDOM_SEED + feature_index)
+        rng.shuffle(shuffled_values, axis=0)
+        X_permuted[:, :, feature_index] = shuffled_values
+        permuted_scaled = model.predict(X_permuted, verbose=0)
+        permuted_pred = y_scaler.inverse_transform(permuted_scaled).ravel()
+        permuted_mae = float(mean_absolute_error(test_actual, permuted_pred))
+        feature_effect_rows.append({
+            "Variable": feature_name,
+            "MAE_after_shuffling_kWh": permuted_mae,
+            "MAE_increase_kWh": permuted_mae - baseline_mae,
         })
-    feature_effects = pd.DataFrame(effect_rows)
+    feature_effects = pd.DataFrame(feature_effect_rows)
     if not feature_effects.empty:
-        feature_effects = feature_effects.sort_values(
-            "MAE_increase_kWh", ascending=False
-        ).reset_index(drop=True)
+        feature_effects = feature_effects.sort_values("MAE_increase_kWh", ascending=False).reset_index(drop=True)
 
-    # Refit scalers and model on all available historical data for final forecast.
-    # The test model remains the one used for reported test metrics.
-    full_x_scaler, full_y_scaler = MinMaxScaler(), MinMaxScaler()
-    full_x = full_x_scaler.fit_transform(raw_x)
-    full_y = full_y_scaler.fit_transform(raw_y)
-    if selected_features:
-        full_predictor_scaler = MinMaxScaler()
-        full_predictor_scaler.fit(work[selected_features].to_numpy(dtype=float))
-        full_predictor_scaled = full_predictor_scaler.transform(
-            work[selected_features].to_numpy(dtype=float)
+    sequence_history = x_scaled.copy()
+    future_predictions = []
+    last_date = pd.Timestamp(work["Month"].iloc[-1])
+    future_months = pd.date_range(last_date + pd.offsets.MonthBegin(1), periods=int(horizon), freq="MS")
+    aligned_future, projection_methods = project_future_predictors(work, future_months, selected_features)
+
+    for _, future_row in aligned_future.iterrows():
+        future_values = [float(future_row[col]) for col in selected_features]
+        sequence_history, next_kwh = append_future_step(
+            model, sequence_history, future_values, x_scaler, y_scaler,
+            lookback, feature_cols
         )
-    else:
-        full_predictor_scaler = None
-        full_predictor_scaled = np.zeros((n, 0), dtype=float)
-    Xh_full, Xc_full, y_full, _ = make_dual_sequences(
-        full_x, full_predictor_scaled, full_y, lookback, lookback, n
-    )
-    tf.keras.backend.clear_session()
-    final_model = build_lstm_model(lookback, len(feature_cols), units, dropout)
-    final_args = dict(
-        epochs=int(epochs), batch_size=min(8, len(Xh_full)),
-        verbose=0, shuffle=False
-    )
-    if len(Xh_full) >= 12:
-        final_args["callbacks"] = [EarlyStopping(monitor="loss", patience=12, restore_best_weights=True)]
-    final_model.fit([Xh_full, Xc_full], y_full, **final_args)
+        future_predictions.append(next_kwh)
 
-    forecast, projected_predictors, projection_methods = recursive_forecast(
-        final_model, work, selected_features, lookback, horizon,
-        full_x_scaler, full_y_scaler, full_predictor_scaler
-    )
     evaluation = pd.DataFrame({
         "Month": work["Month"].iloc[test_positions].to_numpy(),
         "Actual_kWh": test_actual,
         "Predicted_kWh": test_pred,
         "Absolute_Error_kWh": np.abs(test_actual - test_pred),
     })
-    return final_model, metrics, evaluation, forecast, None, feature_effects, projected_predictors, projection_methods
+    forecast = pd.DataFrame({"Month": future_months, "Forecast_kWh": future_predictions})
+    return model, metrics, evaluation, forecast, history, feature_effects
+
 
 
 def set_extra_column_selection(columns, selected):
@@ -615,7 +571,7 @@ with st.sidebar:
     st.markdown("## 📈 Load Forecast Studio")
     st.caption("LSTM Edition")
     st.markdown("---")
-    page = st.radio("NAVIGATION", ["Home", "Forecast & Evaluation", "How to Use", "About"])
+    page = st.radio("NAVIGATION", ["Home", "Historical Dashboard", "Forecast & Evaluation", "How to Use", "About"])
     st.markdown("---")
     st.caption("Monthly electricity consumption forecasting")
     st.caption(f"Version {APP_VERSION}")
@@ -635,8 +591,8 @@ if page == "Home":
            "Prepare monthly electricity and operational records, then generate an LSTM-based forecast.")
 
     st.write(
-        "Upload your historical monthly electricity consumption and operational records, "
-        "select the variables to include, and generate a future monthly forecast."
+        "Upload one combined spreadsheet containing monthly kWh and operational variables, "
+        "or upload a separate file for additional variables. Then prepare the dataset and generate a future monthly forecast."
     )
 
     left, right = st.columns(2)
@@ -902,6 +858,87 @@ if page == "Home":
         st.info("Next: open Forecast & Evaluation, choose predictors, and configure the LSTM.")
 
 
+# ----------------------------- HISTORICAL DASHBOARD -----------------------------
+elif page == "Historical Dashboard":
+    header("Historical Consumption Dashboard",
+           "Explore monthly electricity-use patterns from the uploaded and prepared dataset.")
+
+    data = st.session_state.prepared_df
+    if data is None:
+        st.warning("Upload and prepare your dataset first on the Home page.")
+        st.stop()
+
+    hist = data.copy()
+    hist["Month"] = pd.to_datetime(hist["Month"])
+    hist = hist.sort_values("Month")
+    values = hist["Consumption_kWh"].astype(float)
+
+    latest_month = hist.iloc[-1]["Month"]
+    previous_month_value = float(values.iloc[-2]) if len(values) > 1 else np.nan
+    latest_value = float(values.iloc[-1])
+    change = ((latest_value - previous_month_value) / abs(previous_month_value) * 100
+              if len(values) > 1 and previous_month_value != 0 else np.nan)
+
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("Total recorded consumption", f"{values.sum():,.2f} kWh")
+    k2.metric("Average monthly consumption", f"{values.mean():,.2f} kWh")
+    k3.metric("Highest monthly consumption", f"{values.max():,.2f} kWh")
+    k4.metric("Latest recorded month", latest_month.strftime("%b %Y"),
+              f"{change:+.2f}% vs. previous month" if np.isfinite(change) else None)
+
+    st.markdown("### Monthly consumption trend")
+    trend = go.Figure()
+    trend.add_trace(go.Scatter(
+        x=hist["Month"], y=values, mode="lines+markers",
+        name="Monthly consumption", line=dict(width=3),
+        fill="tozeroy"
+    ))
+    trend.update_layout(
+        title="Historical Monthly Electricity Consumption",
+        xaxis_title="Month", yaxis_title="Consumption (kWh)",
+        template="plotly_white", height=420
+    )
+    st.plotly_chart(trend, use_container_width=True)
+
+    st.markdown("### Yearly consumption summary")
+    hist["Year"] = hist["Month"].dt.year
+    yearly = hist.groupby("Year", as_index=False).agg(
+        Total_Consumption_kWh=("Consumption_kWh", "sum"),
+        Average_Monthly_kWh=("Consumption_kWh", "mean"),
+        Highest_Monthly_kWh=("Consumption_kWh", "max"),
+        Months_Recorded=("Consumption_kWh", "count"),
+    )
+    st.dataframe(yearly.round(2), hide_index=True, use_container_width=True)
+
+    st.markdown("### Average consumption by calendar month")
+    hist["Calendar_Month"] = hist["Month"].dt.month
+    monthly_pattern = hist.groupby("Calendar_Month", as_index=False)["Consumption_kWh"].mean()
+    monthly_pattern["Calendar_Month"] = monthly_pattern["Calendar_Month"].map(
+        lambda m: month_name[int(m)]
+    )
+    seasonal_fig = go.Figure(go.Bar(
+        x=monthly_pattern["Calendar_Month"],
+        y=monthly_pattern["Consumption_kWh"],
+        name="Average kWh"
+    ))
+    seasonal_fig.update_layout(
+        title="Average Historical Consumption by Month",
+        xaxis_title="Calendar month", yaxis_title="Average consumption (kWh)",
+        template="plotly_white", height=380
+    )
+    st.plotly_chart(seasonal_fig, use_container_width=True)
+
+    high_month = hist.loc[hist["Consumption_kWh"].idxmax()]
+    low_month = hist.loc[hist["Consumption_kWh"].idxmin()]
+    st.info(
+        f"Highest recorded month: {high_month['Month']:%B %Y} "
+        f"({high_month['Consumption_kWh']:,.2f} kWh). "
+        f"Lowest recorded month: {low_month['Month']:%B %Y} "
+        f"({low_month['Consumption_kWh']:,.2f} kWh)."
+    )
+    st.caption("This dashboard describes uploaded historical records only; it does not modify model inputs or forecast results.")
+
+
 # ----------------------------- FORECAST -----------------------------
 elif page == "Forecast & Evaluation":
     header("Forecast & Evaluation",
@@ -957,9 +994,9 @@ elif page == "Forecast & Evaluation":
             st.info("No additional predictors selected. The model will use historical kWh only.")
         if selected_features:
             st.info(
-                "Each selected predictor is supplied to a dedicated same-month input branch of the LSTM, in addition "
-                "to the historical sequence. Its relationship with kWh is learned from the uploaded history; "
-                "the model does not force a positive or negative causal effect."
+                "Each selected predictor is a separate input feature in the LSTM. Its contribution is learned "
+                "from historical patterns; the model does not force a positive or negative relationship. "
+                "A separate sensitivity analysis can quantify how predictions change when one input changes."
             )
     else:
         st.info("No numeric predictors found. The model will use historical kWh only.")
@@ -967,7 +1004,7 @@ elif page == "Forecast & Evaluation":
     st.markdown("### 2. LSTM settings")
     a, b, c = st.columns(3)
     with a:
-        lookback = st.number_input("Lookback (months)", min_value=2, max_value=24, value=2, step=1)
+        lookback = st.number_input("Lookback (months)", min_value=2, max_value=24, value=12, step=1)
     with b:
         default_test = min(6, max(2, len(data) // 5))
         test_size = st.number_input("Test months", min_value=1, max_value=max(1, len(data) - 8),
@@ -979,19 +1016,22 @@ elif page == "Forecast & Evaluation":
     with d:
         epochs = st.number_input("Maximum epochs", min_value=10, max_value=300, value=100, step=10)
     with e:
-        units = st.selectbox("LSTM units", [16, 24, 32, 48, 64], index=0)
+        units = st.selectbox("LSTM units", [16, 24, 32, 48, 64], index=3)
     with f:
-        dropout = st.slider("Dropout rate", 0.0, 0.5, 0.5, 0.05)
+        dropout = st.slider("Dropout rate", 0.0, 0.5, 0.1, 0.05)
 
-    st.markdown("### 3. Model evaluation")
+    st.markdown("### 3. Evaluation")
+    st.info(
+        "Historical evaluation is a chronological one-step-ahead test. Each test month is predicted "
+        "using the preceding observed months, including earlier actual test months."
+    )
 
     if st.button("Train LSTM and Generate Forecast", type="primary", use_container_width=True):
         try:
             if len(data) <= int(lookback) + int(test_size) + 5:
                 raise ValueError("There are too few records for the selected lookback and test size. Reduce one or upload more months.")
             with st.spinner("Training LSTM model..."):
-                (model, metrics, evaluation, forecast, history, feature_effects,
-                 projected_predictors, projection_methods) = train_lstm(
+                model, metrics, evaluation, forecast, history, feature_effects = train_lstm(
                     data, selected_features, int(lookback), int(test_size),
                     int(epochs), int(units), float(dropout), int(horizon)
                 )
@@ -1002,8 +1042,6 @@ elif page == "Forecast & Evaluation":
                 "lookback": int(lookback),
                 "test_size": int(test_size),
                 "feature_effects": feature_effects,
-                "projected_predictors": projected_predictors,
-                "projection_methods": projection_methods,
             }
             st.session_state.forecast_result = forecast
             st.success("LSTM training and forecasting completed.")
@@ -1028,6 +1066,36 @@ elif page == "Forecast & Evaluation":
         metric_cols[3].metric(
             "MAPE",
             "N/A" if np.isnan(result["metrics"]["MAPE"]) else f"{result['metrics']['MAPE']:.2f}%",
+        )
+
+        st.markdown("### Accuracy benchmark")
+        nmae_value = result["metrics"]["NMAE"]
+        nrmse_value = result["metrics"]["NRMSE"]
+        mape_value = result["metrics"]["MAPE"]
+        benchmark_table = pd.DataFrame([
+            {
+                "Metric": "NMAE",
+                "Obtained Result": "N/A" if not np.isfinite(nmae_value) else f"{nmae_value:.2f}%",
+                "Benchmark": "Excellent ≤10%; Good >10–20%; Acceptable >20–30%; Poor >30%",
+                "Performance": classify_normalized_error(nmae_value),
+            },
+            {
+                "Metric": "NRMSE",
+                "Obtained Result": "N/A" if not np.isfinite(nrmse_value) else f"{nrmse_value:.2f}%",
+                "Benchmark": "Excellent ≤10%; Good >10–20%; Acceptable >20–30%; Poor >30%",
+                "Performance": classify_normalized_error(nrmse_value),
+            },
+            {
+                "Metric": "MAPE",
+                "Obtained Result": "N/A" if not np.isfinite(mape_value) else f"{mape_value:.2f}%",
+                "Benchmark": "Target: <10%",
+                "Performance": classify_mape(mape_value),
+            },
+        ])
+        st.dataframe(benchmark_table, hide_index=True, use_container_width=True)
+        st.caption(
+            "NMAE and NRMSE use the study's four-level performance classification. "
+            "MAPE is assessed separately against the study target of less than 10%."
         )
 
         with st.expander("How should I interpret these metrics?"):
@@ -1071,21 +1139,6 @@ elif page == "Forecast & Evaluation":
         display_forecast = forecast.copy()
         display_forecast["Month"] = pd.to_datetime(display_forecast["Month"]).dt.strftime("%B %Y")
         st.dataframe(display_forecast, use_container_width=True)
-        if result.get("projected_predictors") is not None and not result["projected_predictors"].empty:
-            st.markdown("#### Projected operational variables used by the LSTM")
-            st.caption(
-                "These are estimated inputs, not actual 2026 operating records. "
-                "The same-month projected values are supplied directly to the kWh prediction."
-            )
-            projected_display = result["projected_predictors"].copy()
-            projected_display["Month"] = pd.to_datetime(projected_display["Month"]).dt.strftime("%B %Y")
-            st.dataframe(projected_display, use_container_width=True)
-            if result.get("projection_methods"):
-                method_rows = pd.DataFrame([
-                    {"Variable": name, "Projection method": method}
-                    for name, method in result["projection_methods"].items()
-                ])
-                st.dataframe(method_rows, hide_index=True, use_container_width=True)
 
         future_fig = go.Figure()
         future_fig.add_trace(go.Scatter(x=data["Month"], y=data["Consumption_kWh"],
@@ -1098,6 +1151,43 @@ elif page == "Forecast & Evaluation":
                                  template="plotly_white", height=430,
                                  legend=dict(orientation="h", y=1.12))
         st.plotly_chart(future_fig, use_container_width=True)
+
+        st.markdown("### Forecast-based energy management insights")
+        st.caption(
+            "These are planning cues derived from the generated forecast only. "
+            "They do not alter, optimize, or retrain the forecasting model."
+        )
+        forecast_values = forecast["Forecast_kWh"].astype(float)
+        average_forecast = float(forecast_values.mean())
+        peak_index = forecast_values.idxmax()
+        lowest_index = forecast_values.idxmin()
+        peak_row = forecast.loc[peak_index]
+        low_row = forecast.loc[lowest_index]
+        f1, f2, f3 = st.columns(3)
+        f1.metric("Average forecast consumption", f"{average_forecast:,.2f} kWh/month")
+        f2.metric("Highest forecast month", f"{pd.to_datetime(peak_row['Month']):%b %Y}",
+                  f"{float(peak_row['Forecast_kWh']):,.2f} kWh")
+        f3.metric("Lowest forecast month", f"{pd.to_datetime(low_row['Month']):%b %Y}",
+                  f"{float(low_row['Forecast_kWh']):,.2f} kWh")
+        above_average = forecast.loc[forecast["Forecast_kWh"] > average_forecast].copy()
+        if not above_average.empty:
+            months_text = ", ".join(
+                pd.to_datetime(m).strftime("%b %Y") for m in above_average["Month"]
+            )
+            st.info(
+                "Months forecast above the forecast-period average: "
+                f"{months_text}. These months may be prioritized for reviewing operating schedules, "
+                "equipment use, and possible energy-saving measures."
+            )
+        else:
+            st.info(
+                "No forecast month is above the forecast-period average. "
+                "Continue routine monitoring and compare future actual bills with these estimates."
+            )
+        st.caption(
+            "Forecast-based insights are indicative only. Confirm operational schedules, production plans, "
+            "and equipment conditions before making energy-management decisions."
+        )
 
         st.download_button(
             "Download forecast (CSV)",
@@ -1122,10 +1212,9 @@ elif page == "Forecast & Evaluation":
         )
 
 
-
 # ----------------------------- USER GUIDE -----------------------------
 elif page == "How to Use":
-    header("User Guide", "Prepare your monthly records and run an LSTM forecast.")
+    header("User Guide", "Prepare monthly records, review historical patterns, and run an LSTM forecast.")
     st.markdown("""
     ### Recommended dataset structure
     Use one row per month. Recommended columns include:
@@ -1150,17 +1239,15 @@ elif page == "How to Use":
     4. Check for missing months, duplicate months, and inconsistent units.
     5. Select only predictors with enough reliable historical observations.
 
-    ### Forecasting assumptions
-    The historical test uses chronological one-step-ahead predictions. For future forecasting, the app
-    projects each selected operational variable from its historical monthly pattern. When a matching month
-    from the previous year exists, that value is used as a seasonal-naive projection. These projected values
-    are passed directly into the LSTM for the same month's kWh prediction. They are estimates, not actuals.
+    ### Forecasting
+    The historical test uses rolling one-step-ahead predictions. Future monthly forecasts are generated
+    automatically from the historical records and the selected predictors.
     """)
 
 
 # ----------------------------- ABOUT -----------------------------
 elif page == "About":
-    header("About Load Forecast Studio", "LSTM edition for monthly electricity consumption forecasting.")
+    header("About Load Forecast Studio", "LSTM edition with historical analysis, model evaluation, and forecast-based planning insights.")
     st.markdown("""
     ### Purpose
     This application prepares monthly electricity and operational data, trains a Long Short-Term Memory
