@@ -46,7 +46,7 @@ div[data-testid="stMetric"] {background:white;padding:13px;border:1px solid #e5e
 </style>
 """, unsafe_allow_html=True)
 
-APP_VERSION = "2.6"
+APP_VERSION = "2.7"
 MONTH_LOOKUP = {m.lower(): i for i, m in enumerate(month_name) if m}
 MONTH_LOOKUP.update({m[:3].lower(): i for i, m in enumerate(month_name) if m})
 
@@ -338,36 +338,35 @@ def make_sequences(features, target_scaled, lookback, start, end):
     return np.asarray(X), np.asarray(y), np.asarray(positions)
 
 
-def validate_future_predictors(future_df, future_months, selected_features):
-    """Align future operational inputs to forecast months; never invent missing values."""
-    if not selected_features:
-        return pd.DataFrame({"Month": pd.to_datetime(future_months)})
-    if future_df is None:
-        raise ValueError(
-            "Upload Future Operational Variables for every selected predictor. "
-            "The model will not silently reuse the last historical values."
-        )
-    future = clean_columns(future_df).copy()
-    if "Month" not in future.columns:
-        raise ValueError("Future Operational Variables must contain a Month/date column.")
-    future["Month"] = pd.to_datetime(future["Month"], errors="coerce").dt.to_period("M").dt.to_timestamp()
-    if future["Month"].isna().any():
-        raise ValueError("Some future operational Month/date values could not be read.")
-    if future["Month"].duplicated().any():
-        raise ValueError("Future Operational Variables contains duplicate months.")
-    missing_cols = [c for c in selected_features if c not in future.columns]
-    if missing_cols:
-        raise ValueError("Future Operational Variables is missing selected columns: " + ", ".join(missing_cols))
-    future = future[["Month"] + list(selected_features)].copy()
+def project_future_predictors(history_df, future_months, selected_features):
+    """Project future predictors automatically using same-month-last-year values.
+
+    If a matching month from the previous year is unavailable, use the
+    historical median for that predictor. These are estimates, not actuals.
+    """
+    projected = pd.DataFrame({"Month": pd.to_datetime(future_months)})
+    methods = {}
     for col in selected_features:
-        future[col] = numeric_clean(future[col])
-    wanted = pd.DataFrame({"Month": pd.to_datetime(future_months)})
-    aligned = wanted.merge(future, on="Month", how="left", validate="one_to_one")
-    missing = aligned[selected_features].isna().any(axis=1)
-    if missing.any():
-        months = aligned.loc[missing, "Month"].dt.strftime("%b %Y").tolist()
-        raise ValueError("Missing future operational values for selected predictors in: " + ", ".join(months))
-    return aligned
+        values = pd.to_numeric(history_df[col], errors="coerce").dropna()
+        if values.empty:
+            raise ValueError(f"Selected predictor '{col}' has no usable historical values.")
+        month_lookup = (
+            history_df.assign(Month=pd.to_datetime(history_df["Month"]))
+            .dropna(subset=[col])
+            .set_index(pd.to_datetime(history_df["Month"]).dt.to_period("M"))[col]
+        )
+        projected_values = []
+        used_seasonal = True
+        for month in projected["Month"]:
+            prior_period = month.to_period("M") - 12
+            value = month_lookup.get(prior_period, np.nan)
+            if pd.isna(value):
+                value = float(values.median())
+                used_seasonal = False
+            projected_values.append(float(value))
+        projected[col] = projected_values
+        methods[col] = "Same month in previous year" if used_seasonal else "Previous-year value where available; otherwise historical median"
+    return projected, methods
 
 
 def append_future_step(model, sequence_history, future_values, x_scaler, y_scaler, lookback, feature_cols):
@@ -384,7 +383,7 @@ def append_future_step(model, sequence_history, future_values, x_scaler, y_scale
     return np.vstack([sequence_history, row]), next_kwh
 
 
-def train_lstm(data, selected_features, lookback, test_size, epochs, units, dropout, horizon, future_predictors=None):
+def train_lstm(data, selected_features, lookback, test_size, epochs, units, dropout, horizon):
     # Reset every random-number generator before building a new model.
     # This is important because Streamlit reruns the script after interactions.
     random.seed(RANDOM_SEED)
@@ -516,7 +515,7 @@ def train_lstm(data, selected_features, lookback, test_size, epochs, units, drop
     future_predictions = []
     last_date = pd.Timestamp(work["Month"].iloc[-1])
     future_months = pd.date_range(last_date + pd.offsets.MonthBegin(1), periods=int(horizon), freq="MS")
-    aligned_future = validate_future_predictors(future_predictors, future_months, selected_features)
+    aligned_future, projection_methods = project_future_predictors(work, future_months, selected_features)
 
     for _, future_row in aligned_future.iterrows():
         future_values = [float(future_row[col]) for col in selected_features]
@@ -903,41 +902,10 @@ elif page == "Forecast & Evaluation":
 
     st.markdown("### 2. Future operational variables")
     st.caption(
-        "Upload month-by-month future values for the predictors selected above. "
-        "Each month's values are passed into the LSTM during forecasting; missing values are not filled automatically."
+        "No separate upload is needed. The app automatically estimates each selected predictor "
+        "for future months using the corresponding month from the previous year. If that value "
+        "is unavailable, it uses the historical median. These projected values are estimates, not actual data."
     )
-    future_file = st.file_uploader(
-        "Upload future operational data (CSV/Excel)", type=["csv", "xlsx", "xls"],
-        accept_multiple_files=False, key="future_operational_upload"
-    )
-    future_predictors = None
-    if future_file is not None:
-        try:
-            future_raw = clean_columns(read_files(future_file))
-            future_cols = list(future_raw.columns)
-            future_month_candidates = [c for c in future_cols if "month" in c.lower() or "date" in c.lower()]
-            if not future_month_candidates:
-                raise ValueError("The future operational file needs a Month/date column.")
-            fm1, fm2 = st.columns(2)
-            with fm1:
-                future_month_col = st.selectbox("Future Month/date column", future_cols,
-                    index=future_cols.index(future_month_candidates[0]), key="future_month_column")
-            future_year_candidates = find_year_columns(future_cols)
-            with fm2:
-                future_year_col = st.selectbox("Future Year column (if separate)", future_year_candidates,
-                    key="future_year_column") if future_year_candidates else None
-            future_periods = parse_months(future_raw, future_month_col, future_year_col)
-            future_predictors = pd.DataFrame({"Month": future_periods.to_timestamp()})
-            for feature in selected_features:
-                if feature not in future_raw.columns:
-                    st.warning(f"Future file does not contain selected variable: {feature}")
-                else:
-                    future_predictors[feature] = numeric_clean(future_raw[feature]).to_numpy()
-            st.dataframe(future_predictors, use_container_width=True)
-            st.success("Future operational data loaded. The selected columns will be used as month-specific LSTM inputs.")
-        except Exception as exc:
-            st.error(f"Could not prepare future operational data: {exc}")
-            future_predictors = None
 
     st.markdown("### 3. LSTM settings")
     a, b, c = st.columns(3)
@@ -962,8 +930,8 @@ elif page == "Forecast & Evaluation":
     st.info(
         "Historical evaluation is a chronological one-step-ahead test. Each test month is predicted "
         "using the preceding observed months, including earlier actual test months. For future "
-        "forecasting, each selected operational predictor must be supplied for each forecast month. "
-        "Those month-specific values are fed into the LSTM; missing values are rejected rather than guessed."
+        "forecasting, selected operational predictors are estimated automatically from the same month "
+        "in the previous year; a historical-median fallback is used when needed. These are estimates, not actuals."
     )
 
     if st.button("Train LSTM and Generate Forecast", type="primary", use_container_width=True):
@@ -973,7 +941,7 @@ elif page == "Forecast & Evaluation":
             with st.spinner("Training LSTM model..."):
                 model, metrics, evaluation, forecast, history, feature_effects = train_lstm(
                     data, selected_features, int(lookback), int(test_size),
-                    int(epochs), int(units), float(dropout), int(horizon), future_predictors
+                    int(epochs), int(units), float(dropout), int(horizon)
                 )
             st.session_state.evaluation_result = {
                 "metrics": metrics,
@@ -1113,9 +1081,9 @@ elif page == "How to Use":
     5. Select only predictors with enough reliable historical observations.
 
     ### Forecasting assumptions
-    The historical test uses rolling one-step-ahead predictions. For future forecasting, upload a separate
-    future operational-variable file with one row per forecast month and columns matching the selected predictors.
-    Each month's supplied predictor values are used as LSTM inputs. Missing future predictor values are not guessed.
+    The historical test uses rolling one-step-ahead predictions. No separate future operational-variable file
+    is required. The app estimates future predictor values from the corresponding month in the previous year,
+    using the historical median when a matching month is unavailable. These projected values are estimates, not actuals.
     """)
 
 
