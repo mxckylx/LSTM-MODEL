@@ -900,14 +900,7 @@ elif page == "Forecast & Evaluation":
     else:
         st.info("No numeric predictors found. The model will use historical kWh only.")
 
-    st.markdown("### 2. Future operational variables")
-    st.caption(
-        "No separate upload is needed. The app automatically estimates each selected predictor "
-        "for future months using the corresponding month from the previous year. If that value "
-        "is unavailable, it uses the historical median. These projected values are estimates, not actual data."
-    )
-
-    st.markdown("### 3. LSTM settings")
+    st.markdown("### 2. LSTM settings")
     a, b, c = st.columns(3)
     with a:
         lookback = st.number_input("Lookback (months)", min_value=2, max_value=24, value=12, step=1)
@@ -926,12 +919,10 @@ elif page == "Forecast & Evaluation":
     with f:
         dropout = st.slider("Dropout rate", 0.0, 0.5, 0.1, 0.05)
 
-    st.markdown("### 3. Evaluation and future-data assumptions")
+    st.markdown("### 3. Evaluation")
     st.info(
         "Historical evaluation is a chronological one-step-ahead test. Each test month is predicted "
-        "using the preceding observed months, including earlier actual test months. For future "
-        "forecasting, selected operational predictors are estimated automatically from the same month "
-        "in the previous year; a historical-median fallback is used when needed. These are estimates, not actuals."
+        "using the preceding observed months, including earlier actual test months."
     )
 
     if st.button("Train LSTM and Generate Forecast", type="primary", use_container_width=True):
@@ -1080,10 +1071,9 @@ elif page == "How to Use":
     4. Check for missing months, duplicate months, and inconsistent units.
     5. Select only predictors with enough reliable historical observations.
 
-    ### Forecasting assumptions
-    The historical test uses rolling one-step-ahead predictions. No separate future operational-variable file
-    is required. The app estimates future predictor values from the corresponding month in the previous year,
-    using the historical median when a matching month is unavailable. These projected values are estimates, not actuals.
+    ### Forecasting
+    The historical test uses rolling one-step-ahead predictions. Future monthly forecasts are generated
+    automatically from the historical records and the selected predictors.
     """)
 
 
